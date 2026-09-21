@@ -4,7 +4,12 @@ from pathlib import Path
 import win32com.client
 from PyPDF2 import PdfReader
 
+from .errors import describe_error
+
 logger = logging.getLogger("exportR." + __name__)
+
+# Từ khoá mặc định trong tên file cần in. Người dùng sửa được ở màn hình CTU.
+DEFAULT_FILE_KEY = "合同_发票_箱单"
 
 
 def print_pdf(excel, file):
@@ -48,12 +53,25 @@ def print_pdf(excel, file):
     return output_pdf
 
 
-def run_ctu_batch(root_folder, status_label=None, row_callback=None):
+def run_ctu_batch(root_folder, status_label=None, row_callback=None,
+                  file_key=DEFAULT_FILE_KEY):
     root_folder = Path(root_folder)
+    file_key = (file_key or "").strip()
+    if not file_key:
+        raise ValueError("Chưa nhập từ khoá tên file cần in")
+
     files = [
         f for f in root_folder.rglob("*.xls*")
-        if "合同_发票_箱单" in f.name and not f.name.startswith("~$")
+        if file_key in f.name and not f.name.startswith("~$")
     ]
+    logger.info(f"CTU scan '{root_folder}' key='{file_key}' -> {len(files)} file(s)")
+
+    if not files:
+        summary = f"⚠️ Không tìm thấy file nào có '{file_key}' trong tên."
+        if status_label:
+            status_label.config(text=summary, fg="red")
+        logger.info(summary)
+        return summary
 
     excel = win32com.client.Dispatch("Excel.Application")
     excel.Visible = False
@@ -75,12 +93,14 @@ def run_ctu_batch(root_folder, status_label=None, row_callback=None):
                 logger.info(f"Printed '{file}' -> '{output_pdf}' ({page_count} pages)")
             except Exception as e:
                 output_pdf = ""
+                page_count = 0
                 failed += 1
-                status = f"ERROR: {e}"
+                # File CIPL.pdf cũ đang mở là nguyên nhân hay gặp nhất
+                status = f"❌ {describe_error(e, file.with_name('CIPL.pdf'))}"
                 logger.exception(f"Failed to print CTU file: {file}")
 
             if row_callback:
-                row_callback(str(file), str(output_pdf), status)
+                row_callback(str(file), str(output_pdf), status, page_count)
     finally:
         excel.Quit()
 
