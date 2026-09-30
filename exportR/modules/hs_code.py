@@ -5,14 +5,14 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+from .settings import APP_DIR, get_setting, set_setting
+
 # URL web app Apps Script (ggl/Code.gs), dạng https://script.google.com/macros/s/<ID>/exec
 # Để trống thì app sẽ hỏi và ghi nhớ khi bấm "Đồng bộ từ Sheet".
 DEFAULT_SHEET_URL = "https://script.google.com/macros/s/AKfycbzB-bHXpeZSHxLY3dGdeyTpEnmNCoDvPyvV7oO8tTWIv3BqbacUOewhhTtNlqdOUZjL/exec"
 SHEET_TIMEOUT = 20
 
-APP_DIR = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "exportR"
-CACHE_FILE = APP_DIR / "hs_code.json"       # bản đồng bộ từ Google Sheet
-SETTINGS_FILE = APP_DIR / "settings.json"   # URL đã lưu
+CACHE_FILE = APP_DIR / "hs_code.json"   # bản đồng bộ từ Google Sheet
 
 
 def normalize_code(value):
@@ -84,24 +84,11 @@ def get_sheet_url():
     url = os.getenv("EXPORTR_HS_URL")
     if url:
         return url.strip()
-    try:
-        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-            return str(json.load(f).get("hs_sheet_url") or DEFAULT_SHEET_URL).strip()
-    except (OSError, ValueError):
-        return DEFAULT_SHEET_URL
+    return str(get_setting("hs_sheet_url") or DEFAULT_SHEET_URL).strip()
 
 
 def set_sheet_url(url):
-    settings = {}
-    try:
-        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-            settings = json.load(f)
-    except (OSError, ValueError):
-        settings = {}
-    settings["hs_sheet_url"] = str(url).strip()
-    APP_DIR.mkdir(parents=True, exist_ok=True)
-    with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-        json.dump(settings, f, ensure_ascii=False, indent=2)
+    set_setting("hs_sheet_url", str(url).strip())
 
 
 def sync_hs_codes_from_sheet(url=None):
