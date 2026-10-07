@@ -118,6 +118,121 @@ def resolve_output_paths(files, configs):
     return outputs
 
 
+# Hằng số HorizontalAlignment của Excel — các kiểu căn lề còn lại (fill,
+# justify, center across selection…) không tràn chữ theo kiểu thường nên bỏ qua.
+XL_GENERAL, XL_LEFT, XL_CENTER, XL_RIGHT = 1, -4131, -4108, -4152
+
+
+class _TextMeasurer:
+    """Đo bề rộng (point) cần để hiện đủ 1 dòng chữ, bằng AutoFit trên 1
+    workbook nháp — để không đụng vào UsedRange/vùng in của file thật."""
+
+    def __init__(self, excel):
+        self.excel = excel
+        self.wb = None
+
+    def width(self, text, font):
+        if self.wb is None:
+            self.wb = self.excel.Workbooks.Add()
+        sheet = self.wb.Worksheets(1)
+        cell = sheet.Cells(1, 1)
+        cell.NumberFormat = "@"
+        # Ô rich text nhiều font thì COM trả về None — giữ font mặc định
+        if font.Name:
+            cell.Font.Name = font.Name
+        if font.Size:
+            cell.Font.Size = font.Size
+        cell.Font.Bold = bool(font.Bold)
+        cell.Font.Italic = bool(font.Italic)
+        cell.Value = text
+        sheet.Columns(1).AutoFit()
+        return sheet.Columns(1).Width
+
+    def close(self):
+        if self.wb is not None:
+            self.wb.Close(False)
+            self.wb = None
+
+
+def _free_width(sheet, row, col, step, first, last, enough):
+    """Bề rộng các ô trống liền kề (theo hướng step) mà chữ được tràn sang.
+
+    Chữ không tràn qua ô có dữ liệu, ô gộp, hay ra ngoài vùng in.
+    """
+    total = 0
+    c = col + step
+    while first <= c <= last and total < enough:
+        neighbor = sheet.Cells(row, c)
+        if neighbor.MergeCells or neighbor.Value not in (None, ""):
+            break
+        total += neighbor.Width
+        c += step
+    return total
+
+
+def _widen_for_cell(sheet, cell, text, measurer, first_col, last_col):
+    area = cell.MergeArea
+    if area.WrapText or area.ShrinkToFit or cell.EntireRow.Hidden:
+        return
+    align = cell.HorizontalAlignment
+    if align not in (XL_GENERAL, XL_LEFT, XL_CENTER, XL_RIGHT):
+        return
+
+    own = area.Width
+    font = cell.Font
+    # Ước lượng rộng tay (kể cả chữ Hán ~1em) — chắc chắn vừa thì khỏi đo
+    if len(text) * (font.Size or 11) * 1.1 + 6 <= own:
+        return
+    needed = measurer.width(text, font)
+    if needed <= own:
+        return
+
+    if cell.MergeCells:
+        deficit = needed - own
+    else:
+        row, col = cell.Row, cell.Column
+        extra = needed - own
+        if align == XL_CENTER:
+            left = _free_width(sheet, row, col, -1, first_col, last_col, extra / 2)
+            right = _free_width(sheet, row, col, 1, first_col, last_col, extra / 2)
+            deficit = extra - 2 * min(left, right)
+        elif align == XL_RIGHT:
+            deficit = extra - _free_width(sheet, row, col, -1, first_col, last_col, extra)
+        else:
+            deficit = extra - _free_width(sheet, row, col, 1, first_col, last_col, extra)
+    if deficit <= 0:
+        return
+
+    # Nới cột cuối (đang hiện) của vùng — ColumnWidth tính theo ký tự còn
+    # Width theo point, quy đổi theo tỉ lệ của chính cột đó.
+    columns = area.Columns
+    for i in range(columns.Count, 0, -1):
+        column = columns(i).EntireColumn
+        if column.Width > 0:
+            ratio = column.ColumnWidth / column.Width
+            # +1pt bù sai số làm tròn theo pixel
+            column.ColumnWidth = min(255, column.ColumnWidth + (deficit + 1) * ratio)
+            logger.info(f"Widened '{sheet.Name}' column {column.Column} "
+                        f"for {cell.Address} by {deficit:.1f}pt")
+            return
+
+
+def _widen_clipped_text(sheet, measurer):
+    """Nới cột vừa đủ để chữ 1 dòng không bị cắt (ô gộp hẹp, hay ô bên cạnh
+    có dữ liệu chặn chữ tràn)."""
+    used = sheet.UsedRange
+    values = used.Value
+    if not isinstance(values, tuple):
+        values = ((values,),)
+    top, first_col = used.Row, used.Column
+    last_col = first_col + used.Columns.Count - 1
+    for r, row in enumerate(values):
+        for c, value in enumerate(row):
+            if isinstance(value, str) and value.strip() and "\n" not in value:
+                cell = sheet.Cells(top + r, first_col + c)
+                _widen_for_cell(sheet, cell, value, measurer, first_col, last_col)
+
+
 def _fit_one_page(sheet):
     sheet.PageSetup.Orientation = 1
     sheet.PageSetup.Zoom = False
@@ -142,9 +257,18 @@ def _job_sheets(config, visible, lookup):
     return [lookup[name.casefold()] for name in wanted]
 
 
-def _export(wb, names, output_pdf):
+def _export(wb, names, output_pdf, measurer, widened):
     for name in names:
-        _fit_one_page(wb.Worksheets(name))
+        sheet = wb.Worksheets(name)
+        # Sheet đã nới ở cấu hình trước (vd In Full) thì khỏi quét lại
+        if name not in widened:
+            widened.add(name)
+            try:
+                _widen_clipped_text(sheet, measurer)
+            except Exception:
+                # Nới cột chỉ là làm đẹp — hỏng thì vẫn in như cũ
+                logger.exception(f"Could not widen columns on sheet '{name}'")
+        _fit_one_page(sheet)
 
     # ExportAsFixedFormat xuất theo thứ tự sheet trong workbook chứ không theo
     # thứ tự chọn, nên phải dời sheet lên đầu trước khi Select.
@@ -173,22 +297,25 @@ def print_workbook(excel, file, jobs):
     cấu hình còn lại của file đó vẫn in.
     """
     wb = excel.Workbooks.Open(str(file))
+    measurer = _TextMeasurer(excel)
     try:
         visible = [sheet.Name for sheet in wb.Worksheets if sheet.Visible == -1]
         lookup = {name.casefold(): name for name in visible}
 
         results = []
+        widened = set()
         for config, output_pdf in jobs:
             try:
                 names = _job_sheets(config, visible, lookup)
                 if not names:
                     raise MissingSheetError(["(workbook không có sheet nào hiện)"])
-                _export(wb, names, output_pdf)
+                _export(wb, names, output_pdf, measurer, widened)
                 results.append((config, output_pdf, None))
             except Exception as e:
                 results.append((config, output_pdf, e))
         return results
     finally:
+        measurer.close()
         wb.Close(False)
 
 
