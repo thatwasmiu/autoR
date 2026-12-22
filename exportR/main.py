@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from datetime import datetime, timedelta, time
 import tkinter as tk
-from tkinter import filedialog, ttk, simpledialog
+from tkinter import filedialog, messagebox, ttk, simpledialog
 from tkcalendar import DateEntry
 import threading
 from collections import defaultdict
@@ -23,6 +23,8 @@ from daily_invoice import get_data
 # from weekly_report import create_weekly_report
 from hs_code_check import run_hs_check
 from log_config import setup_logging
+from version import APP_NAME, VERSION
+import updater
 
 logger = setup_logging()
 ignore_folders = {"xml", "__pycache__"}
@@ -107,7 +109,6 @@ def collect_daily_data(root, status_label=None):
         if f.is_dir() and f.name.lower() not in ignore_folders
     ]
     folders = sorted(folders, key=folder_sort_key)
-    folders = re_index_folder(folders)
     grouped = defaultdict(list)
 
     for i, folder in enumerate(folders, start=1):
@@ -156,20 +157,6 @@ def export_excel(root, grouped, status_label=None):
 
 
 
-def re_index_folder(folders):
-    updated = []
-
-    for i, folder in enumerate(folders, start=1):
-        base_name = re.sub(r'^\d+\.\s*', '', folder.name)
-        new_folder = folder.parent / f"{i}.{base_name}"
-
-        if folder != new_folder:
-            folder = folder.rename(new_folder)
-
-        updated.append(folder)
-
-    return updated
-
 def folder_sort_key(f):
     match = re.match(r"\d+", f.name)
     if match:
@@ -186,7 +173,7 @@ def choose_folder(entry):
 def run_app():
     root = tk.Tk()
     root.iconbitmap(get_resource_path("resources/logo.ico"))
-    root.title("Daily Report Tool")
+    root.title(f"{APP_NAME} v{VERSION} - Daily Report Tool")
     root.geometry("1000x650")
 
     tk.Label(root, text="Selected Folder:").pack(pady=5)
@@ -311,6 +298,63 @@ def run_app():
 
     run_button = tk.Button(root, text="Thực hiện")
     run_button.pack(pady=10)
+
+    # 🔄 Cập nhật app từ GitHub Releases
+    def on_update():
+        if str(run_button["state"]) == "disabled":
+            messagebox.showinfo("Cập nhật", "Đang xử lý, hãy đợi xong rồi cập nhật.", parent=root)
+            return
+        update_button.config(state="disabled")
+        run_button.config(state="disabled")
+        status_label.config(text="🔄 Đang kiểm tra bản mới…", fg="blue")
+
+        def finish(message, color="blue"):
+            status_label.config(text=message, fg=color)
+            update_button.config(state="normal")
+            run_button.config(state="normal")
+
+        def in_background(work, on_success):
+            def task():
+                try:
+                    result = work()
+                except Exception as e:
+                    logger.exception("Update failed")
+                    message = f"❌ Lỗi cập nhật: {e}"
+                    root.after(0, lambda: finish(message, "red"))
+                else:
+                    root.after(0, lambda: on_success(result))
+
+            threading.Thread(target=task, daemon=True).start()
+
+        def show_progress(percent):
+            root.after(0, lambda: status_label.config(text=f"⬇️ Đang tải bản mới… {percent}%"))
+
+        def checked(update):
+            if update is None:
+                finish(f"✅ Đang dùng bản mới nhất (v{VERSION}).")
+            elif messagebox.askyesno(
+                "Cập nhật",
+                f"Có bản mới v{update['version']} (đang dùng v{VERSION}).\nTải và cài đặt ngay?",
+                parent=root,
+            ):
+                in_background(lambda: updater.install(update, show_progress), installed)
+            else:
+                finish("Status: Idle")
+
+        def installed(_):
+            messagebox.showinfo("Cập nhật", "Đã cập nhật xong. Bấm OK để mở lại app.", parent=root)
+            try:
+                updater.restart()
+            except OSError as e:
+                logger.exception("Failed to restart after update")
+                finish(f"✅ Đã cập nhật, hãy tự mở lại app ({e})")
+                return
+            root.destroy()
+
+        in_background(updater.check_for_update, checked)
+
+    update_button = tk.Button(root, text="🔄 Cập nhật", command=on_update)
+    update_button.place(relx=1.0, x=-10, y=10, anchor="ne")
 
     # Nguồn mã HS: cấu hình đi kèm app hoặc bản đồng bộ từ Google Sheet
     hs_source_label = tk.Label(hs_config_frame, text="", fg="gray")
