@@ -45,18 +45,11 @@ def open_workbook(excel, file):
 def hide_dimension_column(sheet):
     # Header is "Dimension （mm)". Matched here because Range.Find also hit
     # cells that only contain the word, such as commodity descriptions.
-    used = sheet.UsedRange
-    # Value2, not Value: Value turns dates into objects needing win32timezone,
-    # which PyInstaller does not bundle.
-    values = used.Value2
-    if not isinstance(values, tuple):  # single-cell sheet
-        values = ((values,),)
-    for r, row in enumerate(values):
-        for c, value in enumerate(row):
-            if isinstance(value, str) and value.strip().lower().startswith("dimension"):
-                cell = sheet.Cells(used.Row + r, used.Column + c)
-                cell.MergeArea.EntireColumn.Hidden = True
-                return
+    for r, c, value in _filled_cells(sheet.UsedRange):
+        if isinstance(value, str) and value.strip().lower().startswith("dimension"):
+            sheet.Cells(r, c).MergeArea.EntireColumn.Hidden = True
+            return
+
 
 # Ký tự Windows không cho đặt trong tên file — tên sheet thì lại cho phép
 INVALID_NAME_CHARS = '\\/:*?"<>|'
@@ -191,7 +184,7 @@ class _TextMeasurer:
 
 
 def _free_width(sheet, row, col, step, first, last, enough):
-    """Bề rộng các ô trống liền kề (theo hướng step) mà chữ được tràn sang.
+    """(bề rộng, cột xa nhất) của các ô trống liền kề mà chữ được tràn sang.
 
     Chữ không tràn qua ô có dữ liệu, ô gộp, hay ra ngoài vùng in.
     """
@@ -203,41 +196,50 @@ def _free_width(sheet, row, col, step, first, last, enough):
             break
         total += neighbor.Width
         c += step
-    return total
+    return total, c - step
+
+
+def _surely_fits(text, font_size, width):
+    """Ước lượng rộng tay (kể cả chữ Hán ~1em) — chắc chắn vừa thì khỏi đo."""
+    return len(text) * font_size * 1.1 + 6 <= width
 
 
 def _widen_for_cell(sheet, cell, text, measurer, first_col, last_col):
+    """Nới cột nếu chữ bị cắt. Trả về (cột trái, cột phải) mà chữ trải tới."""
+    reach = cell.Column, cell.Column
     area = cell.MergeArea
     if area.WrapText or area.ShrinkToFit or cell.EntireRow.Hidden:
-        return
+        return reach
     align = cell.HorizontalAlignment
     if align not in (XL_GENERAL, XL_LEFT, XL_CENTER, XL_RIGHT):
-        return
+        return reach
 
     own = area.Width
     font = cell.Font
-    # Ước lượng rộng tay (kể cả chữ Hán ~1em) — chắc chắn vừa thì khỏi đo
-    if len(text) * (font.Size or 11) * 1.1 + 6 <= own:
-        return
+    if _surely_fits(text, font.Size or 11, own):
+        return reach
     needed = measurer.width(text, font)
     if needed <= own:
-        return
+        return reach
 
+    extra = needed - own
     if cell.MergeCells:
-        deficit = needed - own
+        deficit = extra
     else:
         row, col = cell.Row, cell.Column
-        extra = needed - own
         if align == XL_CENTER:
-            left = _free_width(sheet, row, col, -1, first_col, last_col, extra / 2)
-            right = _free_width(sheet, row, col, 1, first_col, last_col, extra / 2)
+            left, lo = _free_width(sheet, row, col, -1, first_col, last_col, extra / 2)
+            right, hi = _free_width(sheet, row, col, 1, first_col, last_col, extra / 2)
             deficit = extra - 2 * min(left, right)
         elif align == XL_RIGHT:
-            deficit = extra - _free_width(sheet, row, col, -1, first_col, last_col, extra)
+            free, lo = _free_width(sheet, row, col, -1, first_col, last_col, extra)
+            hi, deficit = col, extra - free
         else:
-            deficit = extra - _free_width(sheet, row, col, 1, first_col, last_col, extra)
+            free, hi = _free_width(sheet, row, col, 1, first_col, last_col, extra)
+            lo, deficit = col, extra - free
+        reach = lo, hi
     if deficit <= 0:
-        return
+        return reach
 
     # Nới cột cuối (đang hiện) của vùng — ColumnWidth tính theo ký tự còn
     # Width theo point, quy đổi theo tỉ lệ của chính cột đó.
@@ -250,30 +252,139 @@ def _widen_for_cell(sheet, cell, text, measurer, first_col, last_col):
             column.ColumnWidth = min(255, column.ColumnWidth + (deficit + 1) * ratio)
             logger.info(f"Widened '{sheet.Name}' column {column.Column} "
                         f"for {cell.Address} by {deficit:.1f}pt")
-            return
+            break
+    return reach
 
 
-def _widen_clipped_text(sheet, measurer):
+def _widen_clipped_text(sheet, measurer, box, first_col, last_col):
     """Nới cột vừa đủ để chữ 1 dòng không bị cắt (ô gộp hẹp, hay ô bên cạnh
-    có dữ liệu chặn chữ tràn)."""
-    used = sheet.UsedRange
-    values = used.Value2  # not Value: dates would need win32timezone
-    if not isinstance(values, tuple):
+    có dữ liệu chặn chữ tràn). Trả về box mở rộng cho đủ phần chữ tràn ra ngoài."""
+    # Mỗi lần hỏi Excel về 1 ô rất chậm: hỏi cỡ chữ theo dòng và bề rộng theo
+    # cột, chỉ xét kỹ những ô có thể bị cắt. Cột chỉ nới ra nên số cũ vẫn an toàn.
+    top, left, bottom, right = box
+    font_sizes = {r: _range(sheet, (r, left, r, right)).Font.Size
+                  for r in range(top, bottom + 1)}
+    widths = {c: sheet.Columns(c).Width for c in range(left, right + 1)}
+    for r, c, value in list(_filled_cells(_range(sheet, box))):
+        if isinstance(value, str) and "\n" not in value:
+            # Size là None khi dòng có nhiều cỡ chữ
+            if font_sizes[r] and _surely_fits(value, font_sizes[r], widths[c]):
+                continue
+            left, right = _widen_for_cell(sheet, sheet.Cells(r, c), value, measurer,
+                                          first_col, last_col)
+            box = _union(box, (r, left, r, right))
+    return box
+
+
+# Ảnh rộng hơn mức này so với bảng là ảnh chụp màn hình dán nhầm: ảnh thật đo
+# được khoảng 70%, con dấu chỉ khoảng 8%.
+PASTED_IMAGE_RATIO = 0.4
+# Và phải rộng hơn 9cm: sheet chỉ có 1 cột hẹp thì con dấu cũng vượt tỉ lệ trên.
+PASTED_IMAGE_MIN_WIDTH = 255  # point
+MSO_COMMENT, MSO_LINKED_PICTURE, MSO_PICTURE = 4, 11, 13
+
+
+def _range(sheet, box):
+    top, left, bottom, right = box
+    return sheet.Range(sheet.Cells(top, left), sheet.Cells(bottom, right))
+
+
+def _filled_cells(area):
+    """(dòng, cột, giá trị) của các ô có nội dung, bỏ qua ô chỉ có dấu cách."""
+    values = area.Value2  # not Value: dates would need win32timezone
+    if not isinstance(values, tuple):  # single cell
         values = ((values,),)
-    top, first_col = used.Row, used.Column
-    last_col = first_col + used.Columns.Count - 1
+    top, left = area.Row, area.Column
     for r, row in enumerate(values):
         for c, value in enumerate(row):
-            if isinstance(value, str) and value.strip() and "\n" not in value:
-                cell = sheet.Cells(top + r, first_col + c)
-                _widen_for_cell(sheet, cell, value, measurer, first_col, last_col)
+            if value is not None and str(value).strip():
+                yield top + r, left + c, value
+
+
+def _box_of(area):
+    return (area.Row, area.Column,
+            area.Row + area.Rows.Count - 1, area.Column + area.Columns.Count - 1)
+
+
+def _union(a, b):
+    return min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])
+
+
+def _content_box(sheet, area):
+    """Khung nhỏ nhất chứa mọi ô có nội dung (kể cả ô gộp). None nếu trống."""
+    last_col = area.Column + area.Columns.Count - 1
+    merged_rows = {}  # hỏi Excel theo dòng, vì hỏi từng ô rất chậm
+    box = None
+    for r, c, _ in _filled_cells(area):
+        cell_box = (r, c, r, c)
+        if r not in merged_rows:
+            # None: dòng có cả ô gộp lẫn ô thường
+            row = _range(sheet, (r, area.Column, r, last_col))
+            merged_rows[r] = row.MergeCells is not False
+        if merged_rows[r]:
+            cell_box = _box_of(sheet.Cells(r, c).MergeArea)
+        box = _union(box, cell_box) if box else cell_box
+    return box
+
+
+def _remove_pasted_images(sheet, table_width):
+    """Xoá ảnh chụp màn hình dán nhầm, giữ con dấu/chữ ký. Trả về số ảnh đã xoá."""
+    limit = max(table_width * PASTED_IMAGE_RATIO, PASTED_IMAGE_MIN_WIDTH)
+    pasted = [
+        shape for shape in sheet.Shapes
+        if shape.Type in (MSO_PICTURE, MSO_LINKED_PICTURE)
+        and shape.Width > limit
+    ]
+    for shape in pasted:
+        logger.info(f"Removed pasted image '{shape.Name}' on sheet '{sheet.Name}'")
+        shape.Delete()
+    return len(pasted)
+
+
+def _tidy_sheet(sheet, measurer):
+    """Bỏ ảnh dán nhầm, nới cột, rồi thu vùng in sát nội dung để chữ in ra to hơn.
+    Trả về số ảnh đã bỏ."""
+    preset = sheet.PageSetup.PrintArea  # vùng in người làm file đã đặt sẵn
+    area = sheet.Range(preset) if preset else sheet.UsedRange
+    if area.Areas.Count > 1:
+        return 0
+    box = _content_box(sheet, area)
+    if box is None:
+        return 0
+
+    removed = _remove_pasted_images(sheet, _range(sheet, box).Width)
+    try:
+        shapes = [s for s in sheet.Shapes if s.Visible and s.Type != MSO_COMMENT]
+        for shape in shapes:
+            shape.Placement = 2  # xlMove: nới cột không làm méo con dấu
+        # Chữ được tràn tự do, trừ khi vùng in đã đặt sẵn sẽ cắt nó
+        limit = _box_of(area) if preset else (1, 1, sheet.Rows.Count, sheet.Columns.Count)
+        box = _widen_clipped_text(sheet, measurer, box, limit[1], limit[3])
+        for shape in shapes:
+            start, end = shape.TopLeftCell, shape.BottomRightCell
+            box = _union(box, (start.Row, start.Column, end.Row, end.Column))
+        box = (max(box[0], limit[0]), max(box[1], limit[1]),
+               min(box[2], limit[2]), min(box[3], limit[3]))
+        sheet.PageSetup.PrintArea = _range(sheet, box).Address
+    except Exception:
+        # Chỉ là làm đẹp — hỏng thì vẫn in như cũ
+        logger.exception(f"Could not tidy sheet '{sheet.Name}'")
+    return removed
 
 
 def _fit_one_page(sheet):
-    sheet.PageSetup.Orientation = 1
-    sheet.PageSetup.Zoom = False
-    sheet.PageSetup.FitToPagesWide = 1
-    sheet.PageSetup.FitToPagesTall = 1
+    setup = sheet.PageSetup
+    setup.Orientation = 1
+    setup.Zoom = False
+    setup.FitToPagesWide = 1
+    setup.FitToPagesTall = 1
+    setup.CenterHorizontally = True
+    margin = 28  # point, ~1cm
+    setup.LeftMargin = setup.RightMargin = margin
+    if not any((setup.LeftHeader, setup.CenterHeader, setup.RightHeader)):
+        setup.TopMargin = margin
+    if not any((setup.LeftFooter, setup.CenterFooter, setup.RightFooter)):
+        setup.BottomMargin = margin
 
 
 def _job_sheets(config, visible, lookup):
@@ -293,19 +404,15 @@ def _job_sheets(config, visible, lookup):
     return [lookup[name.casefold()] for name in wanted]
 
 
-def _export(wb, names, output_pdf, measurer, widened):
+def _export(wb, names, output_pdf, measurer, tidied):
+    """tidied: {tên sheet: số ảnh đã bỏ}, dùng chung giữa các cấu hình."""
     for name in names:
         sheet = wb.Worksheets(name)
-        # Sheet đã ẩn cột Dimension và nới ở cấu hình trước (vd In Full) thì khỏi quét lại
-        if name not in widened:
+        # Sheet đã dọn ở cấu hình trước (vd In Full) thì khỏi làm lại
+        if name not in tidied:
             hide_dimension_column(sheet)
-            widened.add(name)
-            try:
-                _widen_clipped_text(sheet, measurer)
-            except Exception:
-                # Nới cột chỉ là làm đẹp — hỏng thì vẫn in như cũ
-                logger.exception(f"Could not widen columns on sheet '{name}'")
-        _fit_one_page(sheet)
+            tidied[name] = _tidy_sheet(sheet, measurer)
+            _fit_one_page(sheet)
 
     # ExportAsFixedFormat xuất theo thứ tự sheet trong workbook chứ không theo
     # thứ tự chọn, nên phải dời sheet lên đầu trước khi Select.
@@ -330,7 +437,7 @@ def print_workbook(excel, file, jobs):
     dễ vướng dialog của Excel.
 
     jobs: [(cấu hình, đường dẫn PDF)].
-    Trả về [(cấu hình, đường dẫn PDF, lỗi hoặc None)] — 1 cấu hình hỏng thì các
+    Trả về [(cấu hình, đường dẫn PDF, lỗi hoặc None, số ảnh đã bỏ)] — 1 cấu hình hỏng thì các
     cấu hình còn lại của file đó vẫn in.
     """
     # Work on a local copy. In a OneDrive folder, Excel AutoSave could write the
@@ -351,18 +458,19 @@ def _print_local(excel, file, jobs):
         lookup = {name.casefold(): name for name in visible}
 
         results = []
-        widened = set()
+        tidied = {}
         for config, output_pdf in jobs:
             try:
                 names = _job_sheets(config, visible, lookup)
                 if not names:
                     raise MissingSheetError(["(workbook không có sheet nào hiện)"])
                 local_pdf = file.with_name("export.pdf")
-                _export(wb, names, local_pdf, measurer, widened)
+                _export(wb, names, local_pdf, measurer, tidied)
                 retry_locked(shutil.copyfile, local_pdf, output_pdf)
-                results.append((config, output_pdf, None))
+                removed = sum(tidied[name] for name in names)
+                results.append((config, output_pdf, None, removed))
             except Exception as e:
-                results.append((config, output_pdf, e))
+                results.append((config, output_pdf, e, 0))
         return results
     finally:
         measurer.close()
@@ -413,9 +521,9 @@ def run_ctu_batch(root_folders, status_label=None, row_callback=None,
             except Exception as e:
                 # Không mở nổi workbook — mọi cấu hình của file này cùng hỏng
                 logger.exception(f"Failed to open CTU file: {file}")
-                results = [(config, target, e) for config, target in jobs]
+                results = [(config, target, e, 0) for config, target in jobs]
 
-            for config, target, error in results:
+            for config, target, error, removed in results:
                 if error is None:
                     try:
                         page_count = len(PdfReader(target).pages)
@@ -423,6 +531,8 @@ def run_ctu_batch(root_folders, status_label=None, row_callback=None,
                         page_count = 0
                     processed += 1
                     status = f"OK Page: {page_count}"
+                    if removed:
+                        status += f" (đã bỏ {removed} ảnh dán)"
                     output_pdf = str(target)
                     logger.info(f"Printed '{file}' [{config}] -> '{target}' "
                                 f"({page_count} pages)")
