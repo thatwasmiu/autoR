@@ -1,4 +1,9 @@
+import os
 import time
+
+
+class FileLockedError(PermissionError):
+    """Message is ready to show to the user."""
 
 
 def retry_locked(action, *args, attempts=4, delay=1):
@@ -8,7 +13,8 @@ def retry_locked(action, *args, attempts=4, delay=1):
             return action(*args)
         except PermissionError as e:
             if attempt == attempts:
-                raise PermissionError(
-                    f"File đang mở hoặc OneDrive đang khoá, hãy đóng file rồi chạy lại: {e.filename}"
+                raise FileLockedError(
+                    "File đang mở hoặc OneDrive đang khoá, hãy đóng file rồi chạy lại: "
+                    + os.path.basename(e.filename2 or e.filename or "")
                 ) from e
             time.sleep(delay)

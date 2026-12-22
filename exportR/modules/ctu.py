@@ -3,12 +3,27 @@ import shutil
 import tempfile
 from pathlib import Path
 
-import win32com.client
 from PyPDF2 import PdfReader
 
+from .errors import describe_error
 from .files import retry_locked
+from .office import office_app
 
 logger = logging.getLogger("exportR." + __name__)
+
+# Từ khoá mặc định trong tên file cần in. Người dùng sửa được ở màn hình CTU.
+DEFAULT_FILE_KEY = "合同_发票_箱单"
+
+# Nhãn của cấu hình "in toàn bộ workbook" — mọi cấu hình khác là tên sheet.
+FULL = "In Full"
+
+# Mỗi phần tử là 1 cấu hình = 1 file PDF. Nhiều sheet trong cùng 1 cấu hình thì
+# cách nhau dấu phẩy ("INVForm, PackingList") và gộp chung vào 1 PDF.
+DEFAULT_PRINT_CONFIGS = [FULL, "PackingList", "INVForm", "SHIPPING AGREEMENT"]
+
+# In Full luôn được in nên UI hiện nó thành dòng cố định, không xoá được —
+# đây là phần còn lại mà người dùng thêm/bớt được.
+DEFAULT_SHEET_CONFIGS = [c for c in DEFAULT_PRINT_CONFIGS if c != FULL]
 
 
 def open_workbook(excel, file):
@@ -43,51 +58,261 @@ def hide_dimension_column(sheet):
                 cell.MergeArea.EntireColumn.Hidden = True
                 return
 
+# Ký tự Windows không cho đặt trong tên file — tên sheet thì lại cho phép
+INVALID_NAME_CHARS = '\\/:*?"<>|'
 
-def print_pdf(excel, file):
-    # Work on a local copy. In a OneDrive folder, Excel AutoSave could write the
-    # hidden column and moved sheets back to the source; syncing can lock files;
-    # and long paths break Excel. The copy also drops the Outlook tag that
-    # triggers Protected View.
-    output_pdf = file.with_name("CIPL.pdf")
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        local = Path(tmp) / file.name
-        local_pdf = Path(tmp) / output_pdf.name
-        retry_locked(shutil.copyfile, file, local)
-        wb = open_workbook(excel, local)
-        try:
-            export_pdf(wb, local_pdf)
-        finally:
-            wb.Close(False)
-        retry_locked(shutil.copyfile, local_pdf, output_pdf)
-    return output_pdf
+# Thứ tự ưu tiên khi in toàn bộ workbook (so khớp không phân biệt hoa thường)
+FULL_SHEET_ORDER = ("invform", "packinglist")
 
 
-def export_pdf(wb, output_pdf):
-    all_sheets = [sheet.Name for sheet in wb.Worksheets if sheet.Visible == -1]
+class MissingSheetError(Exception):
+    """Workbook không có (hoặc đang ẩn) sheet mà cấu hình yêu cầu."""
 
-    ordered = []
-    if "INVForm" in all_sheets:
-        ordered.append("INVForm")
-    if "PackingList" in all_sheets:
-        ordered.append("PackingList")
+    def __init__(self, names):
+        self.names = list(names)
+        super().__init__("Không có sheet " + ", ".join(self.names))
 
-    for name in all_sheets:
-        if name not in ordered:
-            ordered.append(name)
 
-    for name in ordered:
+def parse_config(config):
+    """Tên các sheet của 1 cấu hình. Trả về [] nghĩa là in toàn bộ workbook."""
+    text = (config or "").strip()
+    if not text or text.casefold() == FULL.casefold():
+        return []
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def normalize_configs(configs):
+    """Bỏ dòng trống và dòng trùng, giữ nguyên thứ tự người dùng xếp."""
+    seen = set()
+    result = []
+    for config in configs or []:
+        text = (config or "").strip()
+        key = text.casefold()
+        if not text or key in seen:
+            continue
+        seen.add(key)
+        result.append(FULL if key == FULL.casefold() else text)
+    return result
+
+
+def parse_saved_configs(value):
+    """Đọc cấu hình in đã lưu -> [(tên, có bật không)]. None nghĩa là chưa lưu.
+
+    Chấp nhận cả bản lưu cũ (list chuỗi, coi như bật hết) lẫn bản mới
+    (list {"name", "on"}) để người dùng nâng cấp app không mất cấu hình.
+    """
+    if not isinstance(value, list):
+        return None
+    entries = []
+    for item in value:
+        if isinstance(item, str):
+            name, enabled = item.strip(), True
+        elif isinstance(item, dict):
+            name, enabled = str(item.get("name", "")).strip(), bool(item.get("on", True))
+        else:
+            continue
+        if name:
+            entries.append((name, enabled))
+    return entries
+
+
+def sanitize_filename(name):
+    cleaned = "".join("_" if ch in INVALID_NAME_CHARS else ch for ch in name)
+    # Windows cắt bỏ dấu cách/dấu chấm ở cuối tên file
+    return cleaned.strip(" .") or "Sheet"
+
+
+def config_base_name(config):
+    """Tên file (chưa có .pdf) mà 1 cấu hình xuất ra."""
+    sheets = parse_config(config)
+    return "CIPL" if not sheets else sanitize_filename(sheets[0])
+
+
+def unique_path(folder, stem, claimed):
+    """Đường dẫn PDF chưa có trên đĩa và chưa bị cấu hình khác chiếm lần chạy này."""
+    candidate = folder / f"{stem}.pdf"
+    index = 0
+    while candidate.exists() or candidate in claimed:
+        index += 1
+        candidate = folder / f"{stem} ({index}).pdf"
+    claimed.add(candidate)
+    return candidate
+
+
+def resolve_output_paths(files, configs):
+    """{(file, cấu hình): đường dẫn PDF}.
+
+    Không bao giờ ghi đè: tên đã có sẵn trên đĩa, hoặc đã cấp cho file Excel
+    khác trong cùng thư mục ở lần chạy này, thì đánh số "(1)", "(2)"…
+    """
+    claimed = set()
+    outputs = {}
+    for file in files:
+        for config in configs:
+            outputs[(file, config)] = unique_path(
+                file.parent, config_base_name(config), claimed)
+    return outputs
+
+
+# Hằng số HorizontalAlignment của Excel — các kiểu căn lề còn lại (fill,
+# justify, center across selection…) không tràn chữ theo kiểu thường nên bỏ qua.
+XL_GENERAL, XL_LEFT, XL_CENTER, XL_RIGHT = 1, -4131, -4108, -4152
+
+
+class _TextMeasurer:
+    """Đo bề rộng (point) cần để hiện đủ 1 dòng chữ, bằng AutoFit trên 1
+    workbook nháp — để không đụng vào UsedRange/vùng in của file thật."""
+
+    def __init__(self, excel):
+        self.excel = excel
+        self.wb = None
+
+    def width(self, text, font):
+        if self.wb is None:
+            self.wb = self.excel.Workbooks.Add()
+        sheet = self.wb.Worksheets(1)
+        cell = sheet.Cells(1, 1)
+        cell.NumberFormat = "@"
+        # Ô rich text nhiều font thì COM trả về None — giữ font mặc định
+        if font.Name:
+            cell.Font.Name = font.Name
+        if font.Size:
+            cell.Font.Size = font.Size
+        cell.Font.Bold = bool(font.Bold)
+        cell.Font.Italic = bool(font.Italic)
+        cell.Value = text
+        sheet.Columns(1).AutoFit()
+        return sheet.Columns(1).Width
+
+    def close(self):
+        if self.wb is not None:
+            self.wb.Close(False)
+            self.wb = None
+
+
+def _free_width(sheet, row, col, step, first, last, enough):
+    """Bề rộng các ô trống liền kề (theo hướng step) mà chữ được tràn sang.
+
+    Chữ không tràn qua ô có dữ liệu, ô gộp, hay ra ngoài vùng in.
+    """
+    total = 0
+    c = col + step
+    while first <= c <= last and total < enough:
+        neighbor = sheet.Cells(row, c)
+        if neighbor.MergeCells or neighbor.Value2 not in (None, ""):
+            break
+        total += neighbor.Width
+        c += step
+    return total
+
+
+def _widen_for_cell(sheet, cell, text, measurer, first_col, last_col):
+    area = cell.MergeArea
+    if area.WrapText or area.ShrinkToFit or cell.EntireRow.Hidden:
+        return
+    align = cell.HorizontalAlignment
+    if align not in (XL_GENERAL, XL_LEFT, XL_CENTER, XL_RIGHT):
+        return
+
+    own = area.Width
+    font = cell.Font
+    # Ước lượng rộng tay (kể cả chữ Hán ~1em) — chắc chắn vừa thì khỏi đo
+    if len(text) * (font.Size or 11) * 1.1 + 6 <= own:
+        return
+    needed = measurer.width(text, font)
+    if needed <= own:
+        return
+
+    if cell.MergeCells:
+        deficit = needed - own
+    else:
+        row, col = cell.Row, cell.Column
+        extra = needed - own
+        if align == XL_CENTER:
+            left = _free_width(sheet, row, col, -1, first_col, last_col, extra / 2)
+            right = _free_width(sheet, row, col, 1, first_col, last_col, extra / 2)
+            deficit = extra - 2 * min(left, right)
+        elif align == XL_RIGHT:
+            deficit = extra - _free_width(sheet, row, col, -1, first_col, last_col, extra)
+        else:
+            deficit = extra - _free_width(sheet, row, col, 1, first_col, last_col, extra)
+    if deficit <= 0:
+        return
+
+    # Nới cột cuối (đang hiện) của vùng — ColumnWidth tính theo ký tự còn
+    # Width theo point, quy đổi theo tỉ lệ của chính cột đó.
+    columns = area.Columns
+    for i in range(columns.Count, 0, -1):
+        column = columns(i).EntireColumn
+        if column.Width > 0:
+            ratio = column.ColumnWidth / column.Width
+            # +1pt bù sai số làm tròn theo pixel
+            column.ColumnWidth = min(255, column.ColumnWidth + (deficit + 1) * ratio)
+            logger.info(f"Widened '{sheet.Name}' column {column.Column} "
+                        f"for {cell.Address} by {deficit:.1f}pt")
+            return
+
+
+def _widen_clipped_text(sheet, measurer):
+    """Nới cột vừa đủ để chữ 1 dòng không bị cắt (ô gộp hẹp, hay ô bên cạnh
+    có dữ liệu chặn chữ tràn)."""
+    used = sheet.UsedRange
+    values = used.Value2  # not Value: dates would need win32timezone
+    if not isinstance(values, tuple):
+        values = ((values,),)
+    top, first_col = used.Row, used.Column
+    last_col = first_col + used.Columns.Count - 1
+    for r, row in enumerate(values):
+        for c, value in enumerate(row):
+            if isinstance(value, str) and value.strip() and "\n" not in value:
+                cell = sheet.Cells(top + r, first_col + c)
+                _widen_for_cell(sheet, cell, value, measurer, first_col, last_col)
+
+
+def _fit_one_page(sheet):
+    sheet.PageSetup.Orientation = 1
+    sheet.PageSetup.Zoom = False
+    sheet.PageSetup.FitToPagesWide = 1
+    sheet.PageSetup.FitToPagesTall = 1
+
+
+def _job_sheets(config, visible, lookup):
+    """Các sheet của 1 cấu hình, theo đúng thứ tự sẽ in."""
+    wanted = parse_config(config)
+    if not wanted:
+        ordered = []
+        for key in FULL_SHEET_ORDER:
+            if key in lookup:
+                ordered.append(lookup[key])
+        ordered += [name for name in visible if name not in ordered]
+        return ordered
+
+    missing = [name for name in wanted if name.casefold() not in lookup]
+    if missing:
+        raise MissingSheetError(missing)
+    return [lookup[name.casefold()] for name in wanted]
+
+
+def _export(wb, names, output_pdf, measurer, widened):
+    for name in names:
         sheet = wb.Worksheets(name)
-        hide_dimension_column(sheet)
-        sheet.PageSetup.Orientation = 1
-        sheet.PageSetup.Zoom = False
-        sheet.PageSetup.FitToPagesWide = 1
-        sheet.PageSetup.FitToPagesTall = 1
+        # Sheet đã ẩn cột Dimension và nới ở cấu hình trước (vd In Full) thì khỏi quét lại
+        if name not in widened:
+            hide_dimension_column(sheet)
+            widened.add(name)
+            try:
+                _widen_clipped_text(sheet, measurer)
+            except Exception:
+                # Nới cột chỉ là làm đẹp — hỏng thì vẫn in như cũ
+                logger.exception(f"Could not widen columns on sheet '{name}'")
+        _fit_one_page(sheet)
 
-    for i, name in enumerate(ordered):
+    # ExportAsFixedFormat xuất theo thứ tự sheet trong workbook chứ không theo
+    # thứ tự chọn, nên phải dời sheet lên đầu trước khi Select.
+    for i, name in enumerate(names):
         wb.Worksheets(name).Move(Before=wb.Worksheets(i + 1))
 
-    wb.Worksheets(ordered).Select()
+    wb.Worksheets(names).Select()
     wb.ActiveSheet.ExportAsFixedFormat(
         Type=0,
         Filename=str(output_pdf),
@@ -98,55 +323,128 @@ def export_pdf(wb, output_pdf):
     )
 
 
-def run_ctu_batch(root_folders, status_label=None, row_callback=None):
-    # dict.fromkeys: a folder and its parent may both be selected
-    files = list(dict.fromkeys(
-        f for root in root_folders for f in Path(root).rglob("*.xls*")
-        if "合同_发票_箱单" in f.name and not f.name.startswith("~$")
-    ))
+def print_workbook(excel, file, jobs):
+    """In 1 file Excel ra nhiều PDF.
 
-    excel = None
+    Workbook chỉ mở đúng 1 lần cho mọi cấu hình — mở lại từng lần vừa chậm vừa
+    dễ vướng dialog của Excel.
+
+    jobs: [(cấu hình, đường dẫn PDF)].
+    Trả về [(cấu hình, đường dẫn PDF, lỗi hoặc None)] — 1 cấu hình hỏng thì các
+    cấu hình còn lại của file đó vẫn in.
+    """
+    # Work on a local copy. In a OneDrive folder, Excel AutoSave could write the
+    # hidden/widened columns and moved sheets back to the source; syncing can
+    # lock files; and long paths break Excel. The copy also drops the Outlook
+    # tag that triggers Protected View.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        local = Path(tmp) / file.name
+        retry_locked(shutil.copyfile, file, local)
+        return _print_local(excel, local, jobs)
+
+
+def _print_local(excel, file, jobs):
+    wb = open_workbook(excel, file)
+    measurer = _TextMeasurer(excel)
+    try:
+        visible = [sheet.Name for sheet in wb.Worksheets if sheet.Visible == -1]
+        lookup = {name.casefold(): name for name in visible}
+
+        results = []
+        widened = set()
+        for config, output_pdf in jobs:
+            try:
+                names = _job_sheets(config, visible, lookup)
+                if not names:
+                    raise MissingSheetError(["(workbook không có sheet nào hiện)"])
+                local_pdf = file.with_name("export.pdf")
+                _export(wb, names, local_pdf, measurer, widened)
+                retry_locked(shutil.copyfile, local_pdf, output_pdf)
+                results.append((config, output_pdf, None))
+            except Exception as e:
+                results.append((config, output_pdf, e))
+        return results
+    finally:
+        measurer.close()
+        wb.Close(False)
+
+
+def run_ctu_batch(root_folders, status_label=None, row_callback=None,
+                  file_key=DEFAULT_FILE_KEY, print_configs=None):
+    file_key = (file_key or "").strip()
+    if not file_key:
+        raise ValueError("Chưa nhập từ khoá tên file cần in")
+
+    configs = normalize_configs(
+        DEFAULT_PRINT_CONFIGS if print_configs is None else print_configs)
+    if not configs:
+        raise ValueError("Chưa cấu hình sheet cần in")
+
+    # Sắp xếp để thứ tự đánh số "(n)" và thứ tự dòng trong bảng luôn như nhau
+    # set: a folder and its parent may both be selected
+    files = sorted({
+        f for root in root_folders for f in Path(root).rglob("*.xls*")
+        if file_key in f.name and not f.name.startswith("~$")
+    })
+    logger.info(f"CTU scan {[str(r) for r in root_folders]} key='{file_key}' configs={configs} "
+                f"-> {len(files)} file(s)")
+
+    if not files:
+        summary = f"⚠️ Không tìm thấy file nào có '{file_key}' trong tên."
+        if status_label:
+            status_label.config(text=summary, fg="red")
+        logger.info(summary)
+        return summary
+
+    outputs = resolve_output_paths(files, configs)
+
     processed = 0
     failed = 0
 
-    try:
-        # DispatchEx: always our own Excel, never the one the user is working in
-        excel = win32com.client.DispatchEx("Excel.Application")
-        excel.Visible = False
-        excel.DisplayAlerts = False
-        excel.AutomationSecurity = 3  # never run macros from emailed files
-
+    with office_app("Excel.Application") as excel:
         for idx, file in enumerate(files, 1):
             if status_label:
                 status_label.config(text=f"🖨️ In CTU ({idx}/{len(files)}): {file.name}")
                 status_label.update_idletasks()
+
+            jobs = [(config, outputs[(file, config)]) for config in configs]
             try:
-                output_pdf = print_pdf(excel, file)
-                page_count = len(PdfReader(output_pdf).pages)
-                processed += 1
-                status = f"OK Page: {page_count}"
-                logger.info(f"Printed '{file}' -> '{output_pdf}' ({page_count} pages)")
+                results = print_workbook(excel, file, jobs)
             except Exception as e:
-                output_pdf = ""
-                failed += 1
-                status = f"ERROR: {e}"
-                logger.exception(f"Failed to print CTU file: {file}")
+                # Không mở nổi workbook — mọi cấu hình của file này cùng hỏng
+                logger.exception(f"Failed to open CTU file: {file}")
+                results = [(config, target, e) for config, target in jobs]
 
-            if row_callback:
-                row_callback(str(file), str(output_pdf), status)
-    finally:
-        if excel is not None:
-            try:
-                excel.Quit()
-            except Exception:
-                logger.exception("Failed to quit Excel")
+            for config, target, error in results:
+                if error is None:
+                    try:
+                        page_count = len(PdfReader(target).pages)
+                    except Exception:
+                        page_count = 0
+                    processed += 1
+                    status = f"OK Page: {page_count}"
+                    output_pdf = str(target)
+                    logger.info(f"Printed '{file}' [{config}] -> '{target}' "
+                                f"({page_count} pages)")
+                else:
+                    page_count = 0
+                    output_pdf = ""
+                    failed += 1
+                    # File PDF cũ đang mở là nguyên nhân hay gặp nhất
+                    status = f"❌ {describe_error(error, target)}"
+                    logger.error(f"Failed to print '{file}' [{config}]: {error}")
 
+                if row_callback:
+                    row_callback(str(file), output_pdf, status, page_count, config)
+
+    total = len(files) * len(configs)
     if failed:
-        summary = f"⚠️ Done. Printed {processed} file(s), {failed} file(s) lỗi — xem cột Status."
+        summary = (f"⚠️ Done. Xuất {processed}/{total} PDF từ {len(files)} file, "
+                   f"{failed} lỗi — xem cột Status.")
         if status_label:
             status_label.config(text=summary, fg="red")
     else:
-        summary = f"✅ Done. Printed {processed} file(s)."
+        summary = f"✅ Done. Xuất {processed} PDF từ {len(files)} file."
         if status_label:
             status_label.config(text=summary)
     logger.info(summary)

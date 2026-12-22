@@ -1,10 +1,11 @@
 import re
 import sys
 import os
+import random
 from pathlib import Path
 from datetime import datetime, timedelta, time
 import tkinter as tk
-from tkinter import messagebox, ttk, simpledialog
+from tkinter import filedialog, messagebox, ttk, simpledialog, font as tkfont
 from tkcalendar import DateEntry
 import threading
 from collections import defaultdict
@@ -12,6 +13,21 @@ from collections import defaultdict
 from modules import (
     write_daily_report,
     run_ctu_batch,
+    DEFAULT_FILE_KEY,
+    DEFAULT_PRINT_CONFIGS,
+    DEFAULT_SHEET_CONFIGS,
+    FULL,
+    normalize_configs,
+    parse_saved_configs,
+    get_setting,
+    set_setting,
+    attach_files_to_pdf,
+    AttachError,
+    describe_error,
+    probe_page_count,
+    kind_of,
+    DEFAULT_STYLE,
+    FILE_TYPES,
     describe_hs_codes,
     list_active_hs_codes,
     get_sheet_url,
@@ -61,6 +77,64 @@ TULIP = [
 TULIP_PETAL_ROWS = 4
 TULIP_COLORS = ["#e03131", "#f06595", "#f59f00", "#ae3ec9"]
 
+# ✨ Lấp lánh: mỗi đốm sáng dần rồi tắt dần theo vòng, lệch pha nhau
+SPARKLE_CYCLE = [" ", " ", " ", "·", "✧", "✦", "✧", "·", " "]
+# Nền app là #f0f0f0 nên trắng/vàng nhạt sẽ tàng hình — dùng dải vàng cam đậm
+SPARKLE_COLORS = ["#f59f00", "#e67700", "#e8590c", "#f06595"]
+SPARKLE_SKY_ROWS = 2      # dải trời phía trên bánh để đốm sáng bay
+SPARKLE_MARGIN = 7        # lề trống hai bên, cũng để đốm sáng bay
+SPARKLE_COUNT = 34
+SPARKLE_SEED = 20260921
+
+_sparkle_cache = {}
+
+
+def sparkle_spots(free_cells, key):
+    """Bốc vị trí đốm sáng NGAY TRONG các ô nền trống, không bốc rồi loại —
+    bốc rồi loại thì phần lớn đốm rơi vào nét vẽ và bị bỏ, hình gần như không lấp lánh.
+    Bố cục nền không đổi giữa các khung nên chỉ tính 1 lần cho mỗi khổ hình."""
+    if key not in _sparkle_cache:
+        rng = random.Random(SPARKLE_SEED)
+        chosen = rng.sample(free_cells, min(SPARKLE_COUNT, len(free_cells)))
+        _sparkle_cache[key] = [
+            (row, col, rng.randrange(len(SPARKLE_CYCLE)),
+             rng.randrange(len(SPARKLE_COLORS)))
+            for row, col in chosen
+        ]
+    return _sparkle_cache[key]
+
+
+def merge_runs(cells):
+    """Gộp các ô liền nhau cùng tag để Text.insert ít lần hơn."""
+    runs = []
+    for char, tag in cells:
+        if runs and runs[-1][1] == tag:
+            runs[-1][0] += char
+        else:
+            runs.append([char, tag])
+    return [(text, tag) for text, tag in runs]
+
+
+def add_sparkles(rows, tick):
+    """Rắc đốm sáng vào nền trống quanh hình.
+
+    Chỉ nhận ô mang tag "space" — ô trắng bên trong bánh hay giữa cánh hoa mang
+    tag của chính nét vẽ đó, nếu lọc theo ký tự trắng thì đốm sẽ rơi vào giữa hình.
+    """
+    grid = [[(ch, tag) for text, tag in row for ch in text] for row in rows]
+    free_cells = [(r, c)
+                  for r, line in enumerate(grid)
+                  for c, (_, tag) in enumerate(line)
+                  if tag == "space"]
+    key = (len(grid), max(len(line) for line in grid))
+
+    for row, col, phase, color in sparkle_spots(free_cells, key):
+        glyph = SPARKLE_CYCLE[(tick + phase) % len(SPARKLE_CYCLE)]
+        if glyph != " ":
+            grid[row][col] = (glyph, f"sparkle{color}")
+
+    return [merge_runs(line) for line in grid]
+
 
 def cake_frame(tick):
     """1 khung hình: list các dòng, mỗi dòng là list (đoạn chữ, tag).
@@ -89,9 +163,13 @@ def cake_frame(tick):
          ("  ", "space"), tulip(2, row), (" ", "space"), tulip(3, row)]
         for row, (line, tag) in enumerate(cake)
     ]
+    margin = (" " * SPARKLE_MARGIN, "space")
+    rows = [[margin] + row + [margin] for row in rows]
+
     width = sum(len(text) for text, _ in rows[0])
-    rows.append([("^" * width, "stem")])
-    return rows
+    sky = [[(" " * width, "space")] for _ in range(SPARKLE_SKY_ROWS)]
+    rows = sky + rows + [[("^" * width, "stem")]]
+    return add_sparkles(rows, tick)
 
 
 def format_date_only(date_str):
@@ -213,7 +291,7 @@ def run_app():
     tk.Button(root, text="Browse", command=lambda: choose_folders(root, folder_entry)).pack(pady=5)
 
     # ✅ Report type selection
-    report_type = tk.StringVar(value="daily")
+    report_type = tk.StringVar(value="ctu")
 
     tk.Label(root, text="Chọn chức năng:").pack(pady=5)
 
@@ -231,6 +309,100 @@ def run_app():
 
     # ✅ HS code source row (shown only for HS Check)
     hs_config_frame = tk.Frame(root)
+
+    # ✅ Cấu hình CTU (chỉ hiện ở mode CTU): từ khoá tên file + danh sách cấu
+    # hình in. Mỗi dòng cấu hình xuất ra 1 PDF; nhiều sheet trong cùng 1 dòng
+    # thì cách nhau dấu phẩy và gộp chung. "In Full" gộp toàn bộ sheet vào 1
+    # file CIPL.pdf, luôn in và không xoá được. Cả hai được lưu cho lần mở sau.
+    ctu_config_frame = tk.Frame(root)
+
+    tk.Label(ctu_config_frame, text="Từ khoá tên file:").grid(
+        row=0, column=0, sticky="e", padx=(0, 6), pady=2)
+    ctu_key_entry = tk.Entry(ctu_config_frame, width=34)
+    ctu_key_entry.grid(row=0, column=1, sticky="w", pady=2)
+
+    tk.Label(ctu_config_frame, text="Cấu hình in:").grid(
+        row=1, column=0, sticky="ne", padx=(0, 6), pady=2)
+    ctu_config_rows = tk.Frame(ctu_config_frame)
+    ctu_config_rows.grid(row=1, column=1, sticky="w", pady=2)
+
+    # Mỗi dòng: [checkbox bật/tắt] [tên cấu hình] [✕ xoá]. Dòng "In Full" tắt
+    # được nhưng không xoá được, nên chỗ nút ✕ của nó là khoảng trống cho thẳng hàng.
+    _x_probe = tk.Button(ctu_config_rows, text="✕", width=2)
+    CONFIG_X_WIDTH = _x_probe.winfo_reqwidth()
+    _x_probe.destroy()
+
+    ctu_config_items = []   # [{"on": BooleanVar, "box": Combobox, "fixed": bool}]
+
+    def remove_config_row(item):
+        item["box"].master.destroy()
+        ctu_config_items.remove(item)
+
+    def add_config_row(value="", enabled=True, fixed=False):
+        row = tk.Frame(ctu_config_rows)
+        row.pack(anchor="w", pady=1)
+
+        on = tk.BooleanVar(value=enabled)
+        tk.Checkbutton(row, variable=on).pack(side="left")
+
+        box = ttk.Combobox(row, width=32,
+                           values=[FULL] if fixed else DEFAULT_SHEET_CONFIGS,
+                           state="disabled" if fixed else "normal")
+        box.set(value)
+        box.pack(side="left")
+
+        item = {"on": on, "box": box, "fixed": fixed}
+        if fixed:
+            tk.Frame(row, width=CONFIG_X_WIDTH, height=1).pack(side="left", padx=4)
+        else:
+            tk.Button(row, text="✕", width=2,
+                      command=lambda: remove_config_row(item)).pack(side="left", padx=4)
+        ctu_config_items.append(item)
+        return item
+
+    def set_config_rows(entries):
+        """Thay toàn bộ dòng sheet bằng entries [(tên, có bật)]. In Full giữ nguyên."""
+        for item in [i for i in ctu_config_items if not i["fixed"]]:
+            remove_config_row(item)
+        for name, enabled in entries:
+            add_config_row(name, enabled)
+
+    def read_config_rows():
+        """Các cấu hình đang bật, theo đúng thứ tự hiển thị."""
+        return normalize_configs(
+            [i["box"].get() for i in ctu_config_items if i["on"].get()])
+
+    def dump_config_rows():
+        """Bản lưu xuống settings — giữ cả dòng đang tắt để lần sau còn thấy."""
+        return [{"name": i["box"].get().strip(), "on": bool(i["on"].get())}
+                for i in ctu_config_items if i["box"].get().strip()]
+
+    def reset_ctu_config():
+        """Về mặc định, xoá luôn bản đã lưu để lần mở app sau cũng là mặc định."""
+        ctu_key_entry.delete(0, "end")
+        ctu_key_entry.insert(0, DEFAULT_FILE_KEY)
+        ctu_full_item["on"].set(True)
+        set_config_rows([(name, True) for name in DEFAULT_SHEET_CONFIGS])
+        set_setting("ctu_file_key", None)
+        set_setting("ctu_print_configs", None)
+
+    ctu_config_buttons = tk.Frame(ctu_config_frame)
+    ctu_config_buttons.grid(row=2, column=1, sticky="w", pady=(2, 0))
+    tk.Button(ctu_config_buttons, text="+ Thêm", width=10,
+              command=lambda: add_config_row()).pack(side="left")
+    tk.Button(ctu_config_buttons, text="↺ Mặc định", width=12,
+              command=reset_ctu_config).pack(side="left", padx=6)
+
+    ctu_full_item = add_config_row(FULL, fixed=True)   # luôn là dòng đầu tiên
+
+    ctu_key_entry.insert(0, get_setting("ctu_file_key") or DEFAULT_FILE_KEY)
+    saved_configs = parse_saved_configs(get_setting("ctu_print_configs"))
+    if saved_configs is None:
+        saved_configs = [(name, True) for name in DEFAULT_PRINT_CONFIGS]
+    is_full = lambda name: name.casefold() == FULL.casefold()
+    ctu_full_item["on"].set(
+        next((on for name, on in saved_configs if is_full(name)), True))
+    set_config_rows([(name, on) for name, on in saved_configs if not is_full(name)])
 
     from_frame = tk.Frame(week_frame)
     from_frame.pack(side="left", padx=10)
@@ -250,14 +422,47 @@ def run_app():
 
     # 🎂 Bánh kem SNVV — hiện ngay trong cửa sổ chính, thay chỗ nút "Thực hiện"
     first = cake_frame(0)
-    cake_art = tk.Text(root, font=("Consolas", 16),
-                       width=sum(len(text) for text, _ in first[0]), height=len(first),
+    CAKE_COLS = max(sum(len(text) for text, _ in row) for row in first)
+    CAKE_ROWS = len(first)
+    CAKE_FONT_MIN, CAKE_FONT_MAX = 6, 96
+
+    # Khung chiếm hết chỗ trống còn lại; chữ bên trong được canh giữa cả 2 chiều
+    cake_holder = tk.Frame(root, bg=root.cget("bg"))
+    cake_font = tkfont.Font(family="Consolas", size=16)
+    cake_probe = tkfont.Font(family="Consolas", size=16)  # chỉ để đo, không vẽ
+
+    cake_art = tk.Text(cake_holder, font=cake_font, wrap="none",
+                       width=CAKE_COLS, height=CAKE_ROWS,
                        bd=0, highlightthickness=0, bg=root.cget("bg"), cursor="arrow")
+    cake_art.pack(expand=True)
+
+    def fit_cake_font(_event=None):
+        """Phóng chữ to nhất mà vẫn vừa khung — hình nở ra hết phần thừa."""
+        avail_w = cake_holder.winfo_width() - 4
+        avail_h = cake_holder.winfo_height() - 4
+        if avail_w < 20 or avail_h < 20:
+            return
+        best = CAKE_FONT_MIN
+        for size in range(CAKE_FONT_MIN, CAKE_FONT_MAX + 1):
+            cake_probe.config(size=size)
+            if (CAKE_COLS * cake_probe.measure("0") <= avail_w
+                    and CAKE_ROWS * cake_probe.metrics("linespace") <= avail_h):
+                best = size
+            else:
+                break
+        # Chỉ đổi khi thật sự khác, tránh <Configure> tự kích hoạt lặp vô tận
+        if cake_font.cget("size") != best:
+            cake_font.config(size=best)
+
+    cake_holder.bind("<Configure>", fit_cake_font)
+
     cake_art.tag_configure("candle", foreground="#4dabf7")
     cake_art.tag_configure("cake", foreground="#d6336c")
     cake_art.tag_configure("stem", foreground="#2f9e44")
     for i, color in enumerate(TULIP_COLORS):
         cake_art.tag_configure(f"tulip{i}", foreground=color)
+    for i, color in enumerate(SPARKLE_COLORS):
+        cake_art.tag_configure(f"sparkle{i}", foreground=color)
     cake_state = {"after_id": None}
 
     def animate_cake(tick=0):
@@ -274,12 +479,13 @@ def run_app():
         cake_state["after_id"] = root.after(180, animate_cake, tick + 1)
 
     def show_cake():
-        cake_art.pack(after=status_label, pady=10)
+        cake_holder.pack(after=status_label, fill="both", expand=True, pady=(10, 0))
+        root.after_idle(fit_cake_font)
         if cake_state["after_id"] is None:
             animate_cake()
 
     def hide_cake():
-        cake_art.pack_forget()
+        cake_holder.pack_forget()
         if cake_state["after_id"] is not None:
             root.after_cancel(cake_state["after_id"])
             cake_state["after_id"] = None
@@ -294,6 +500,11 @@ def run_app():
             hs_config_frame.pack(before=status_label, pady=5)
         else:
             hs_config_frame.pack_forget()
+
+        if report_type.get() == "ctu":
+            ctu_config_frame.pack(before=status_label, pady=5)
+        else:
+            ctu_config_frame.pack_forget()
 
         if report_type.get() == "snvv":
             hide_actions()
@@ -318,7 +529,7 @@ def run_app():
                    command=on_type_change).pack(side="left", padx=10)
 
     # 🎂 Chỉ hiện vào ngày 11/10
-    if (today.day, today.month) == (11, 10):
+    if (today.day, today.month) == (21, 9):
         tk.Radiobutton(frame, text="SNVV", variable=report_type, value="snvv",
                        command=on_type_change).pack(side="left", padx=10)
 
@@ -587,47 +798,388 @@ def run_app():
 
     tree.bind("<Button-1>", on_cell_click)
 
-    # CTU print results table — hidden until a CTU batch finishes
+    # CTU print results — mỗi file Excel là 1 nhóm: dòng tiêu đề mang tên file
+    # kèm nút mở thư mục/file gốc, bên dưới là 1 dòng cho mỗi PDF đã xuất.
     ctu_frame = tk.Frame(root)
-    ctu_columns = ("excel", "pdf", "status")
-    ctu_tree = ttk.Treeview(ctu_frame, columns=ctu_columns, show="headings", height=12)
-    ctu_tree.heading("excel", text="Excel File")
-    ctu_tree.heading("pdf", text="PDF File")
-    ctu_tree.heading("status", text="Status")
-    ctu_tree.column("excel", width=320, anchor="w")
-    ctu_tree.column("pdf", width=320, anchor="w")
-    ctu_tree.column("status", width=150, anchor="w")
 
-    ctu_vsb = ttk.Scrollbar(ctu_frame, orient="vertical", command=ctu_tree.yview)
-    ctu_tree.configure(yscrollcommand=ctu_vsb.set)
-    ctu_tree.grid(row=0, column=0, sticky="nsew")
-    ctu_vsb.grid(row=0, column=1, sticky="ns")
-    ctu_frame.grid_rowconfigure(0, weight=1)
+    CTU_INDENT = 3              # bề ngang thụt đầu dòng con, tính bằng ký tự
+    CTU_PDF_NAME_WIDTH = 30
+    CTU_STATUS_WIDTH = 26
+    CTU_BTN_WIDTH = 15          # mọi nút cùng bề ngang để 2 cụm thẳng cột
+    CTU_BTN_PADS = ((6, 2), (6, 8))
+    CTU_ATTACH_LABEL = "📎 Gắn thể/Bill"
+
+    # width tính bằng ký tự, còn wraplength/spacer tính bằng pixel — đo bằng mẫu
+    def probe_width(widget):
+        width = widget.winfo_reqwidth()
+        widget.destroy()
+        return width
+
+    CTU_STATUS_WRAP = probe_width(tk.Label(ctu_frame, width=CTU_STATUS_WIDTH)) - 4
+    CTU_INDENT_PX = probe_width(tk.Label(ctu_frame, width=CTU_INDENT))
+    # Cụm 2 nút của dòng con và của dòng tiêu đề rộng bằng nhau
+    CTU_BUTTONS_PX = sum(
+        probe_width(tk.Button(ctu_frame, width=CTU_BTN_WIDTH)) + pad_l + pad_r
+        for pad_l, pad_r in CTU_BTN_PADS)
+
+    CTU_GROUP_FONT = tkfont.nametofont("TkDefaultFont").copy()
+    CTU_GROUP_FONT.configure(weight="bold")
+
+    # Tên file Excel ở dòng tiêu đề trải hết phần cột của dòng con. Phải đo bằng
+    # pixel: 3 label con mỗi cái cộng thêm padding riêng nên 1 label rộng
+    # (3+30+26) ký tự vẫn hụt so với chúng, và font đậm lại rộng hơn font thường.
+    CTU_GROUP_NAME_PX = (CTU_INDENT_PX
+                         + probe_width(tk.Label(ctu_frame, width=CTU_PDF_NAME_WIDTH))
+                         + probe_width(tk.Label(ctu_frame, width=CTU_STATUS_WIDTH)))
+    _h_probe = tk.Label(ctu_frame, text="X", font=CTU_GROUP_FONT)
+    CTU_GROUP_NAME_H = _h_probe.winfo_reqheight()
+    _h_probe.destroy()
+
+    ctu_header = tk.Frame(ctu_frame)
+    ctu_header.grid(row=0, column=0)
+    tk.Frame(ctu_header, width=CTU_INDENT_PX, height=1).pack(side="left")
+    tk.Label(ctu_header, text="File PDF", width=CTU_PDF_NAME_WIDTH,
+             anchor="w").pack(side="left")
+    tk.Label(ctu_header, text="Status", width=CTU_STATUS_WIDTH,
+             anchor="center").pack(side="left")
+    # Spacer khớp bề ngang cụm nút để header thẳng hàng với các dòng bên dưới
+    tk.Frame(ctu_header, width=CTU_BUTTONS_PX, height=1).pack(side="left")
+
+    ctu_canvas = tk.Canvas(ctu_frame, height=260, highlightthickness=0)
+    ctu_scroll = tk.Scrollbar(ctu_frame, orient="vertical", command=ctu_canvas.yview)
+    ctu_canvas.configure(yscrollcommand=ctu_scroll.set)
+    ctu_canvas.grid(row=1, column=0, sticky="nsew")
+    ctu_scroll.grid(row=1, column=1, sticky="ns")
+    ctu_frame.grid_rowconfigure(1, weight=1)
     ctu_frame.grid_columnconfigure(0, weight=1)
 
-    ctu_row_data = {}
+    ctu_rows = tk.Frame(ctu_canvas)
+    ctu_rows_window = ctu_canvas.create_window((0, 0), window=ctu_rows, anchor="nw")
+    ctu_rows.bind("<Configure>",
+                  lambda e: ctu_canvas.configure(scrollregion=ctu_canvas.bbox("all")))
+    ctu_canvas.bind("<Configure>",
+                    lambda e: ctu_canvas.itemconfigure(ctu_rows_window, width=e.width))
 
-    def open_ctu_file(event):
-        item = ctu_tree.identify_row(event.y)
-        column = ctu_tree.identify_column(event.x)
-        if not item:
-            return
+    def on_ctu_wheel(event):
+        ctu_canvas.yview_scroll(int(-event.delta / 120), "units")
+
+    ctu_canvas.bind("<Enter>", lambda e: ctu_canvas.bind_all("<MouseWheel>", on_ctu_wheel))
+    ctu_canvas.bind("<Leave>", lambda e: ctu_canvas.unbind_all("<MouseWheel>"))
+
+    ctu_row_data = {}
+    ctu_groups = {}   # đường dẫn file Excel -> Frame chứa các dòng PDF của nó
+    # Style gắn file dùng chung cho cả phiên — nhớ lựa chọn lần gắn gần nhất
+    attach_style = dict(DEFAULT_STYLE)
+
+    def attach_label(count):
+        return f"📎 {count} file" if count else CTU_ATTACH_LABEL
+
+    def add_hover(button):
+        """Sáng nền khi rê chuột để nút trông bấm được."""
+        idle_bg = button.cget("background")
+        button.bind("<Enter>", lambda e: button.winfo_exists()
+                    and button["state"] == "normal" and button.config(background="#dce9fb"))
+        button.bind("<Leave>", lambda e: button.winfo_exists()
+                    and button.config(background=idle_bg))
+
+    def add_tooltip(widget, text_getter):
+        """Hiện full text khi rê chuột — status lỗi thường dài hơn bề rộng cột."""
+        state = {"win": None}
+
+        def show(_event):
+            text = text_getter()
+            if not text or state["win"]:
+                return
+            win = tk.Toplevel(widget)
+            win.wm_overrideredirect(True)
+            win.wm_geometry(
+                f"+{widget.winfo_rootx()}+{widget.winfo_rooty() + widget.winfo_height() + 4}")
+            tk.Label(win, text=text, background="#ffffe0", relief="solid", borderwidth=1,
+                     justify="left", wraplength=460, padx=6, pady=3).pack()
+            state["win"] = win
+
+        def hide(_event):
+            if state["win"]:
+                state["win"].destroy()
+                state["win"] = None
+
+        widget.bind("<Enter>", show)
+        widget.bind("<Leave>", hide)
+        widget.bind("<Destroy>", hide)
+
+    def set_row_status(data, text):
+        """Ghi status lên dòng: lỗi thì đỏ. Text dài tự xuống dòng, không cắt chữ."""
+        data["status_label"].config(text=text, fg="red" if text.startswith("❌") else "black")
+
+    def open_path(path):
+        if path and os.path.exists(path):
+            os.startfile(path)
+        else:
+            status_label.config(text=f"❌ Không tìm thấy file: {path}", fg="red")
+
+    def add_ctu_group(excel_path):
+        """Dòng tiêu đề của 1 file Excel + khung chứa các dòng PDF của nó."""
+        block = tk.Frame(ctu_rows)
+        block.pack(pady=(6, 0))
+
+        head = tk.Frame(block)
+        head.pack()
+
+        # Khung khoá cứng theo pixel để cụm nút của tiêu đề thẳng cột với dòng con
+        holder = tk.Frame(head, width=CTU_GROUP_NAME_PX, height=CTU_GROUP_NAME_H)
+        holder.pack(side="left")
+        holder.pack_propagate(False)
+        name_lbl = tk.Label(holder, text=f"▼ {os.path.basename(excel_path)}",
+                            anchor="w", font=CTU_GROUP_FONT)
+        name_lbl.pack(side="left", fill="both", expand=True)
+        add_tooltip(name_lbl, lambda: excel_path)
+
+        folder_btn = tk.Button(head, text="📂 Mở thư mục", width=CTU_BTN_WIDTH,
+                               command=lambda: open_path(os.path.dirname(excel_path)))
+        folder_btn.pack(side="left", padx=CTU_BTN_PADS[0])
+        add_hover(folder_btn)
+
+        excel_btn = tk.Button(head, text="📄 File Gốc", width=CTU_BTN_WIDTH,
+                              command=lambda: open_path(excel_path))
+        excel_btn.pack(side="left", padx=CTU_BTN_PADS[1])
+        add_hover(excel_btn)
+
+        body = tk.Frame(block)
+        body.pack()
+        ctu_groups[excel_path] = body
+        return body
+
+    def add_ctu_row(excel_path, pdf_path, status, page_count, config):
+        # run_ctu_batch trả kết quả gom theo từng file nên nhóm luôn liền mạch
+        body = ctu_groups.get(excel_path) or add_ctu_group(excel_path)
+
+        row = tk.Frame(body)
+        row.pack(pady=1)
+        tk.Frame(row, width=CTU_INDENT_PX, height=1).pack(side="left")
+
+        # In hỏng thì chưa có file nào để đặt tên — hiện tên cấu hình thay vào
+        pdf_name = (os.path.splitext(os.path.basename(pdf_path))[0]
+                    if pdf_path else config)
+        name_lbl = tk.Label(row, text=pdf_name, width=CTU_PDF_NAME_WIDTH, anchor="w")
+        name_lbl.pack(side="left")
+        add_tooltip(name_lbl, lambda: pdf_path or config)
+
+        status_lbl = tk.Label(row, width=CTU_STATUS_WIDTH, anchor="center",
+                              wraplength=CTU_STATUS_WRAP, justify="center")
+        status_lbl.pack(side="left")
+
+        pdf_btn = tk.Button(row, text="📄 Mở PDF", width=CTU_BTN_WIDTH,
+                            command=lambda: open_path(pdf_path))
+        pdf_btn.pack(side="left", padx=CTU_BTN_PADS[0])
+        add_hover(pdf_btn)
+
+        attach_btn = tk.Button(row, text=attach_label(0), width=CTU_BTN_WIDTH,
+                               command=lambda: open_attach_dialog(row))
+        attach_btn.pack(side="left", padx=CTU_BTN_PADS[1])
+        add_hover(attach_btn)
+
+        has_pdf = bool(pdf_path) and os.path.exists(pdf_path)
+        if not has_pdf:
+            pdf_btn.config(state="disabled")
+            attach_btn.config(state="disabled")
+
+        data = {
+            "excel": excel_path,
+            "pdf": pdf_path,
+            "base_pages": page_count,
+            "attachments": [],
+            "status_label": status_lbl,
+            "attach_button": attach_btn,
+        }
+        ctu_row_data[row] = data
+        set_row_status(data, status)
+
+    def insert_ctu_row(excel_path, pdf_path, status, page_count=0, config=""):
+        root.after(0, lambda: add_ctu_row(excel_path, pdf_path, status, page_count, config))
+
+    def clear_ctu_rows():
+        for child in ctu_rows.winfo_children():
+            child.destroy()
+        ctu_row_data.clear()
+        ctu_groups.clear()
+
+    def merge_attachments(item, files, style):
         data = ctu_row_data.get(item)
         if not data:
             return
-        excel_path, pdf_path = data
-        if column == "#1" and os.path.exists(excel_path):
-            os.startfile(excel_path)
-        elif column == "#2" and pdf_path and os.path.exists(pdf_path):
-            os.startfile(pdf_path)
+        name = os.path.basename(data["excel"])
+        run_button.config(state="disabled")
+        status_label.config(text=f"📎 Đang gắn {len(files)} file vào {name}…", fg="black")
 
-    ctu_tree.bind("<Double-Button-1>", open_ctu_file)
+        def fail(message):
+            def show():
+                # Ghi lỗi lên chính dòng đó, không chỉ ở thanh status dưới cùng
+                set_row_status(data, f"❌ {message}")
+                status_label.config(text=f"❌ {name}: {message}", fg="red")
+            root.after(0, show)
 
-    def insert_ctu_row(excel_path, pdf_path, status):
-        item_id = ctu_tree.insert(
-            "", "end", values=(os.path.basename(excel_path), pdf_path, status)
-        )
-        ctu_row_data[item_id] = (excel_path, pdf_path)
+        def task():
+            try:
+                total = attach_files_to_pdf(data["pdf"], files, data["base_pages"], style)
+            except AttachError as e:
+                fail(str(e))
+            except Exception as e:
+                logger.exception(f"Failed to attach files to {data['pdf']}")
+                fail(describe_error(e, data["pdf"]))
+            else:
+                def done():
+                    data["attachments"] = list(files)
+                    set_row_status(data, f"OK Page: {total}")
+                    data["attach_button"].config(text=attach_label(len(files)))
+                    status_label.config(
+                        text=f"✅ Đã gắn {len(files)} file vào {name} ({total} trang)",
+                        fg="black")
+                root.after(0, done)
+            finally:
+                root.after(0, lambda: run_button.config(state="normal"))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def open_attach_dialog(item):
+        data = ctu_row_data[item]
+        selected = list(data["attachments"])
+
+        dialog = tk.Toplevel(root)
+        dialog.title(f"Gắn file/Bill — {os.path.basename(data['excel'])}")
+        dialog.transient(root)
+        dialog.resizable(False, False)
+
+        # --- Style áp cho file Word / Excel khi convert sang PDF ---
+        style_frame = tk.LabelFrame(dialog, text="Style cho file Word / Excel")
+        style_frame.pack(padx=10, pady=(10, 6), fill="x")
+
+        orientation_var = tk.StringVar(value=attach_style["orientation"])
+        paper_var = tk.StringVar(value=attach_style["paper"])
+        fit_width_var = tk.BooleanVar(value=attach_style["fit_width"])
+
+        orient_row = tk.Frame(style_frame)
+        orient_row.pack(padx=8, pady=(6, 2), fill="x")
+        tk.Label(orient_row, text="Hướng giấy:", width=12, anchor="w").pack(side="left")
+        for label, value in (("Giữ nguyên", "keep"), ("Dọc", "portrait"), ("Ngang", "landscape")):
+            tk.Radiobutton(orient_row, text=label, variable=orientation_var,
+                           value=value).pack(side="left")
+
+        paper_row = tk.Frame(style_frame)
+        paper_row.pack(padx=8, pady=2, fill="x")
+        tk.Label(paper_row, text="Khổ giấy:", width=12, anchor="w").pack(side="left")
+        for label, value in (("Giữ nguyên", "keep"), ("A4", "a4"), ("Letter", "letter")):
+            tk.Radiobutton(paper_row, text=label, variable=paper_var,
+                           value=value).pack(side="left")
+
+        tk.Checkbutton(style_frame, text="Vừa 1 trang theo chiều ngang (chỉ Excel)",
+                       variable=fit_width_var).pack(padx=8, pady=(2, 8), anchor="w")
+
+        def current_style():
+            return {
+                "orientation": orientation_var.get(),
+                "paper": paper_var.get(),
+                "fit_width": fit_width_var.get(),
+            }
+
+        # --- Xem trước: CIPL gốc + các file đính kèm, kèm số trang ---
+        preview_frame = tk.LabelFrame(dialog, text="Xem trước thứ tự trang")
+        preview_frame.pack(padx=10, fill="both", expand=True)
+
+        preview_columns = ("name", "kind", "pages")
+        preview_tree = ttk.Treeview(preview_frame, columns=preview_columns,
+                                    show="headings", height=8, selectmode="extended")
+        preview_tree.heading("name", text="Thành phần")
+        preview_tree.heading("kind", text="Loại")
+        preview_tree.heading("pages", text="Số trang")
+        preview_tree.column("name", width=330, anchor="w")
+        preview_tree.column("kind", width=70, anchor="center")
+        preview_tree.column("pages", width=80, anchor="center")
+        preview_vsb = ttk.Scrollbar(preview_frame, orient="vertical",
+                                    command=preview_tree.yview)
+        preview_tree.configure(yscrollcommand=preview_vsb.set)
+        preview_tree.grid(row=0, column=0, sticky="nsew", padx=(8, 0), pady=6)
+        preview_vsb.grid(row=0, column=1, sticky="ns", padx=(0, 8), pady=6)
+        preview_frame.grid_rowconfigure(0, weight=1)
+        preview_frame.grid_columnconfigure(0, weight=1)
+
+        total_label = tk.Label(preview_frame, text="", anchor="w", fg="blue")
+        total_label.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 6))
+
+        # item id của dòng CIPL -> không cho xoá
+        base_item = None
+
+        def refresh():
+            nonlocal base_item
+            preview_tree.delete(*preview_tree.get_children())
+            base_item = preview_tree.insert(
+                "", "end",
+                values=(f"{os.path.basename(data['pdf'])} (bản in gốc)", "PDF",
+                        data["base_pages"]),
+            )
+            total = data["base_pages"]
+            unknown = 0
+            for path in selected:
+                pages = probe_page_count(path)
+                if pages is None:
+                    unknown += 1
+                    shown = "?"
+                else:
+                    total += pages
+                    shown = pages
+                preview_tree.insert(
+                    "", "end",
+                    values=(os.path.basename(path), kind_of(path) or "?", shown),
+                )
+            if unknown:
+                total_label.config(
+                    text=f"Tổng: ≈ {total}+ trang "
+                         f"({unknown} file Word/Excel chỉ biết số trang sau khi convert)")
+            else:
+                total_label.config(text=f"Tổng: {total} trang")
+
+        refresh()
+
+        def add_files():
+            paths = filedialog.askopenfilenames(parent=dialog, title="Chọn file để gắn",
+                                                filetypes=FILE_TYPES)
+            for path in paths:
+                if path not in selected:
+                    selected.append(path)
+            refresh()
+
+        def remove_file():
+            children = preview_tree.get_children()
+            indexes = sorted(
+                (children.index(i) - 1 for i in preview_tree.selection() if i != base_item),
+                reverse=True,
+            )
+            for index in indexes:
+                del selected[index]
+            refresh()
+
+        btn_frame = tk.Frame(dialog)
+        btn_frame.pack(padx=10, pady=8, fill="x")
+        tk.Button(btn_frame, text="➕ Thêm file…", width=14,
+                  command=add_files).pack(side="left")
+        tk.Button(btn_frame, text="🗑️ Xoá", width=10,
+                  command=remove_file).pack(side="left", padx=6)
+
+        def confirm():
+            files = list(selected)
+            style = current_style()
+            attach_style.update(style)  # nhớ lựa chọn cho lần gắn sau
+            dialog.destroy()
+            merge_attachments(item, files, style)
+
+        action = tk.Frame(dialog)
+        action.pack(padx=10, pady=(0, 10), fill="x")
+        tk.Button(action, text="✅ Gộp vào PDF", width=16,
+                  command=confirm).pack(side="right")
+        tk.Button(action, text="Huỷ", width=10,
+                  command=dialog.destroy).pack(side="right", padx=6)
+
+        dialog.grab_set()
+        dialog.wait_window()
 
     # HS Check results — mỗi file 1 dòng kèm nút mở file
     hs_frame = tk.Frame(root)
@@ -712,8 +1264,7 @@ def run_app():
         table_frame.pack_forget()
         tree.delete(*tree.get_children())
         ctu_frame.pack_forget()
-        ctu_tree.delete(*ctu_tree.get_children())
-        ctu_row_data.clear()
+        clear_ctu_rows()
         hs_frame.pack_forget()
         clear_hs_rows()
 
@@ -730,7 +1281,24 @@ def run_app():
         missing = [str(f) for f in folders if not f.is_dir()]
         if missing:
             status_label.config(text=f"❌ Không tìm thấy thư mục: {', '.join(missing)}", fg="red")
-        elif folders:
+            return
+
+        ctu_file_key = ctu_key_entry.get().strip()
+        ctu_print_configs = read_config_rows()
+        if selected_type == "ctu":
+            if not ctu_file_key:
+                # Key rỗng sẽ khớp MỌI file .xls* trong cây thư mục — chặn lại
+                status_label.config(text="❌ Chưa nhập từ khoá tên file cần in.", fg="red")
+                ctu_key_entry.focus_set()
+                return
+            if not ctu_print_configs:
+                status_label.config(text="❌ Chưa bật cấu hình in nào.", fg="red")
+                return
+            # Nhớ lại cho lần mở app sau — nút "↺ Mặc định" xoá bản lưu này
+            set_setting("ctu_file_key", ctu_file_key)
+            set_setting("ctu_print_configs", dump_config_rows())
+
+        if folders:
             hide_actions()
             run_button.config(state="disabled")
             status_label.config(fg="blue")
@@ -762,7 +1330,10 @@ def run_app():
                     elif selected_type == "ctu":
                         status_label.config(text="🖨️ Đang in CTU…")
                         root.after(0, show_ctu_results)
-                        run_ctu_batch(folders, status_label, row_callback=insert_ctu_row)
+                        run_ctu_batch(folders, status_label,
+                                      row_callback=insert_ctu_row,
+                                      file_key=ctu_file_key,
+                                      print_configs=ctu_print_configs)
                 except Exception as e:
                     logger.exception("Failed to run report")
                     status_label.config(text=f"❌ Lỗi: {e}", fg="red")
@@ -789,6 +1360,7 @@ def run_app():
 
     root.bind_all("<Button-1>", on_click)
 
+    on_type_change()   # CTU là mode mặc định — hiện sẵn khung cấu hình của nó
     root.mainloop()
 
 def validate_date(from_date, to_date, status_label, run_button): 
