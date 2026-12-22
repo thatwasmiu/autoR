@@ -908,8 +908,10 @@ def run_app():
         widget.bind("<Destroy>", hide)
 
     def set_row_status(data, text):
-        """Ghi status lên dòng: lỗi thì đỏ. Text dài tự xuống dòng, không cắt chữ."""
-        data["status_label"].config(text=text, fg="red" if text.startswith("❌") else "black")
+        """Ghi status lên dòng: lỗi thì đỏ, cần kiểm tra lại thì cam. Text dài tự
+        xuống dòng, không cắt chữ."""
+        color = "red" if text.startswith("❌") else "#c2410c" if "⚠️" in text else "black"
+        data["status_label"].config(text=text, fg=color)
 
     def open_path(path):
         if path and os.path.exists(path):
@@ -988,6 +990,7 @@ def run_app():
             "pdf": pdf_path,
             "base_pages": page_count,
             "attachments": [],
+            "warning": "".join(status.partition("\n")[1:]),  # còn giữ sau khi gắn file
             "status_label": status_lbl,
             "attach_button": attach_btn,
         }
@@ -1029,7 +1032,7 @@ def run_app():
             else:
                 def done():
                     data["attachments"] = list(files)
-                    set_row_status(data, f"OK Page: {total}")
+                    set_row_status(data, f"OK Page: {total}" + data["warning"])
                     data["attach_button"].config(text=attach_label(len(files)))
                     status_label.config(
                         text=f"✅ Đã gắn {len(files)} file vào {name} ({total} trang)",

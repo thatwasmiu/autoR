@@ -437,7 +437,7 @@ def print_workbook(excel, file, jobs):
     dễ vướng dialog của Excel.
 
     jobs: [(cấu hình, đường dẫn PDF)].
-    Trả về [(cấu hình, đường dẫn PDF, lỗi hoặc None, số ảnh đã bỏ)] — 1 cấu hình hỏng thì các
+    Trả về [(cấu hình, đường dẫn PDF, lỗi hoặc None, {sheet: số ảnh đã bỏ})] — 1 cấu hình hỏng thì các
     cấu hình còn lại của file đó vẫn in.
     """
     # Work on a local copy. In a OneDrive folder, Excel AutoSave could write the
@@ -467,10 +467,10 @@ def _print_local(excel, file, jobs):
                 local_pdf = file.with_name("export.pdf")
                 _export(wb, names, local_pdf, measurer, tidied)
                 retry_locked(shutil.copyfile, local_pdf, output_pdf)
-                removed = sum(tidied[name] for name in names)
+                removed = {name: tidied[name] for name in names if tidied[name]}
                 results.append((config, output_pdf, None, removed))
             except Exception as e:
-                results.append((config, output_pdf, e, 0))
+                results.append((config, output_pdf, e, {}))
         return results
     finally:
         measurer.close()
@@ -508,6 +508,7 @@ def run_ctu_batch(root_folders, status_label=None, row_callback=None,
 
     processed = 0
     failed = 0
+    files_to_check = set()  # có ảnh bị bỏ, người dùng cần xem lại
 
     with office_app("Excel.Application") as excel:
         for idx, file in enumerate(files, 1):
@@ -521,7 +522,7 @@ def run_ctu_batch(root_folders, status_label=None, row_callback=None,
             except Exception as e:
                 # Không mở nổi workbook — mọi cấu hình của file này cùng hỏng
                 logger.exception(f"Failed to open CTU file: {file}")
-                results = [(config, target, e, 0) for config, target in jobs]
+                results = [(config, target, e, {}) for config, target in jobs]
 
             for config, target, error, removed in results:
                 if error is None:
@@ -532,7 +533,9 @@ def run_ctu_batch(root_folders, status_label=None, row_callback=None,
                     processed += 1
                     status = f"OK Page: {page_count}"
                     if removed:
-                        status += f" (đã bỏ {removed} ảnh dán)"
+                        files_to_check.add(file)
+                        status += (f"\n⚠️ Đã bỏ {sum(removed.values())} ảnh "
+                                   f"({', '.join(removed)}) — kiểm tra lại")
                     output_pdf = str(target)
                     logger.info(f"Printed '{file}' [{config}] -> '{target}' "
                                 f"({page_count} pages)")
@@ -548,13 +551,14 @@ def run_ctu_batch(root_folders, status_label=None, row_callback=None,
                     row_callback(str(file), output_pdf, status, page_count, config)
 
     total = len(files) * len(configs)
+    check = f" ⚠️ {len(files_to_check)} file có ảnh bị bỏ, hãy kiểm tra lại." if files_to_check else ""
     if failed:
         summary = (f"⚠️ Done. Xuất {processed}/{total} PDF từ {len(files)} file, "
-                   f"{failed} lỗi — xem cột Status.")
+                   f"{failed} lỗi — xem cột Status.{check}")
         if status_label:
             status_label.config(text=summary, fg="red")
     else:
-        summary = f"✅ Done. Xuất {processed} PDF từ {len(files)} file."
+        summary = f"✅ Done. Xuất {processed} PDF từ {len(files)} file.{check}"
         if status_label:
             status_label.config(text=summary)
     logger.info(summary)
