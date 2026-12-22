@@ -4,75 +4,80 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-This is a Windows-only automation toolkit with two independent projects:
+Windows-only automation tools for customs/logistics paperwork, mostly Tkinter GUIs. The folders are independent projects that do not import each other; some hold older copies of the same logic (daily report, CTU printing), so check which one a request means. UI text and many comments are Vietnamese.
 
-- **`autokhai/`** — UI automation scripts that drive Windows desktop apps via `pywinauto`
-- **`ctu/`** — CTU Printer, a Tkinter GUI app that batch-converts Excel files to PDF via Excel COM automation (`win32com.client`)
-- **`checkUI/check.py`** — standalone UI inspector: connects to a running app by title and dumps its control tree
+- **`exportR/`** — the actively developed app, shipped to end users as **Poppico** through GitHub Releases. Most work happens here.
+- **`autoR_app/`** (entry `app.py`) — "R-Chan", a spreadsheet-like GUI (`tksheet`) over SQLite, with its own copies of the daily, weekly and CTU code.
+- **`ctu/`** — older standalone CTU Printer.
+- **`webR/`** — Chrome MV3 extension that fills an Oracle ADF customs form. `spreadR/Code.gs` is an Apps Script that writes records to a Google Sheet.
+- **`ggl/`** — Apps Script web app serving the HS code list that exportR syncs (deployment steps in `ggl/README.md`).
+- **`autokhai/`**, **`checkUI/`** — pywinauto scripts and a control-tree inspector.
+- **`outlook/`**, **`outlook-vba/`**, **`weekly/`** — small standalone scripts.
 
-## Running scripts
+`README.md` (UTF-16) records which folder-name part, filename or Excel label each daily report field comes from.
+
+## Commands
 
 ```powershell
-# Run any script directly
-python autokhai/autokhai.py
-python checkUI/check.py
+# exportR: run from inside exportR/, resources are looked up relative to the current directory
+cd exportR
+pip install -r requirements.txt
+python main.py
+python test_updater.py     # the only automated test; plain asserts, prints PASS
+python build.py            # writes dist/Poppico.exe and dist/latest.json
+
+# Other projects, from the repo root
+python app.py              # R-Chan (also needs tksheet and pywin32, missing from requirements.txt)
+python build_win.py        # builds R-Chan.exe
 python ctu/main.py
+python checkUI/check.py    # target app must already be running
 ```
 
-Scripts require the target application to already be running (pywinauto connects to existing windows by title regex).
+There is no linter or test suite beyond `test_updater.py`.
 
-## Building executables (PyInstaller)
-
-**autokhai HTA launcher** (two-step — internal exe must be built first):
+autokhai HTA launcher (build the internal exe first, the launcher bundles it):
 ```powershell
 cd autokhai/hta
 pyinstaller --onefile autokhai_internal.py
 pyinstaller --onefile --add-binary ".\dist\autokhai_internal.exe;." autokhai_launcher.py
 ```
 
-**CTU Printer** (from `ctu/`):
-```powershell
-cd ctu
-pyinstaller --clean --onefile --noconsole --name "CTU Printer" --add-data "resources/logo.ico;resources" --icon=resources/logo.ico main.py
-```
+## Releasing Poppico
 
-Alternatively, use the `.spec` files:
-```powershell
-pyinstaller autokhai_internal.spec
-pyinstaller CTU_PRINTER.spec
-```
+Raise `VERSION` in `exportR/version.py`, commit and push `main`, then push a matching tag (`v2.4` for `"2.4"`). `.github/workflows/release-poppico.yml` rejects a mismatched tag, then builds and publishes `Poppico.exe` and `latest.json`.
 
-## Architecture
+- Pushing a `v*` tag ships to users: the app checks once at startup and offers the update.
+- `updater.py` downloads from `releases/latest/download/`, not `api.github.com`, whose 60 calls/hour per IP limit was hit from a shared office network. The repo's *latest* release must therefore always be Poppico; do not publish releases of other tools here.
+- The asset name `Poppico.exe` is hardcoded into installed copies through `APP_NAME`; changing it breaks their updates.
+- New dependencies must go in `exportR/requirements.txt`, which CI installs from. Pillow is listed because openpyxl silently drops images from saved workbooks without it.
 
-### autokhai — layered delivery approaches
+## exportR architecture
 
-The `autokhai/` folder contains several prototype approaches for delivering a UI automation action to end-users who don't have Python:
+`main.py` holds the whole GUI inside `run_app()` as nested functions. The user picks one or more folders (stored in the entry joined by ` | `) and a mode; `start_process()` runs it on a daemon thread. New code should touch widgets from threads through `root.after(0, ...)`.
 
-| Subfolder | Approach |
-|---|---|
-| `hta/` | **Production pattern**: `autokhai_launcher.exe` writes a `.hta` file to `%TEMP%` and opens it via `mshta.exe`. The HTA button runs `autokhai_internal.exe` (bundled inside the launcher). Gives a native-looking Windows button without Python. |
-| `ctypes/` | Uses `ctypes.windll.user32.MessageBoxW` for a confirm dialog before running automation. |
-| `tkinter/` | Tkinter multi-button dialog helper (`ask_four_options`). |
-| `main/` | Reference/scratchpad version. |
+- **Daily** — each selected folder is a day folder whose subfolders are shipments. `daily_invoice.get_data()` reads the workbooks in one shipment using the `patterns` table (keyword, regex, filename patterns, sheets) through `modules/excel.py:find_values`. Export writes one `BC_*.xlsx` per day folder. Folders are never renamed: that used to fail with "Access is denied" under OneDrive.
+- **HS Check** — `hs_code_check.py` highlights matching codes in column E of `CARGOES_LIST*` files, in place. Codes come from the Google Sheet cache in `%LOCALAPPDATA%\exportR`, else `resources/hs_code.json`.
+- **CTU** — `modules/ctu.py` prints workbooks matching a filename keyword. Each print config yields one PDF: `In Full` gives `CIPL.pdf`, others are comma-separated sheet names. Existing PDFs are never overwritten, but numbered `(1)`, `(2)`. `modules/attach.py` appends PDF/Word/Excel files, always rebuilding from the first `base_pages` pages so re-attaching replaces earlier attachments.
 
-All automation uses `pywinauto` with `backend="uia"` and connects to windows by `title_re` regex.
+Before a sheet is exported, `ctu.py` hides the `Dimension` column, removes pasted screenshots (wider than both 40% of the table and 9 cm, so stamps and signatures survive), widens clipped columns and shrinks the print area to the content. Removed pictures must stay visible to the user as a warning in the results table.
 
-### ctu/main.py — CTU Printer flow
+User settings live in `%LOCALAPPDATA%\exportR\settings.json` (`modules/settings.py`). Tests that drive the GUI should point `LOCALAPPDATA` elsewhere.
 
-1. User picks a root folder via GUI
-2. Worker thread (daemon) recursively finds all `*.xls*` files whose name starts with `合同_发票_箱单`
-3. For each file: opens via Excel COM, reorders sheets (`INVForm` first, then `PackingList`, then rest), sets each sheet to fit-to-1-page portrait, exports all sheets as a single `CIPL.pdf` alongside the source file
-4. Results shown in a `ttk.Treeview`; double-click opens the Excel or PDF; "Retry Selected" re-processes a failed row
-5. `get_resource_path()` handles PyInstaller's `_MEIPASS` temp path for bundled resources (icon)
+### Constraints that have caused bugs
 
-### checkUI/check.py — UI Inspector
+Users work in OneDrive-synced folders on files saved from Outlook.
 
-Tkinter app that calls `dlg.print_control_identifiers()` on a connected window and streams the output to a scrolled text widget (via `sys.stdout` redirect). Used to discover `auto_id` / `control_type` values needed when writing new pywinauto scripts.
+- **Never open a user's file directly in Excel/Word.** Copy it to a temp folder and work there: AutoSave can write changes back to the source, sync locks files, and Outlook's mark triggers Protected View.
+- Wrap copies and writes in user folders with `modules/files.py:retry_locked`.
+- Start Office with `modules/office.py:office_app`. It initialises COM on the calling thread, uses a private instance, disables macros and always quits.
+- Read cells with `Value2`, not `Value`: dates returned by `Value` need `win32timezone`, which PyInstaller does not bundle.
+- Every COM call is slow. Query whole ranges, rows or columns instead of single cells, and touch `PageSetup` as little as possible.
+- Use `modules/folder_dialog.py` (ctypes) for multi-folder picking; pywin32 does not expose `IFileOpenDialog`. It must run off the Tk thread.
+- Missing-module and COM-threading errors often appear only in the packaged exe, so check COM or dependency changes in a PyInstaller build, not just from source.
+- The exe writes no log file (`log_config.py`), so errors must be shown in the UI. Running from source appends to the tracked `exportR/exportR.log`; leave it out of commits.
 
-## Dependencies
+## Other projects
 
-- `pywinauto` — Windows UI automation (UIA backend)
-- `pywin32` (`win32com.client`) — Excel COM automation
-- `PyPDF2` — read PDF page counts after export
-- `tkinter` — bundled with CPython; run `ctu/test.py` to verify it's available
-- `pyinstaller` — packaging to `.exe`
+- **autokhai** — prototypes for giving a pywinauto action to users without Python. `hta/` is the production pattern: the launcher exe writes an `.hta` to `%TEMP%`, opens it with `mshta.exe`, and its button runs the bundled internal exe. Scripts use `backend="uia"` and connect by `title_re`; use `checkUI/check.py` to find `auto_id` and `control_type` values.
+- **ctu/main.py** — prints every sheet of files starting with `合同_发票_箱单` to one `CIPL.pdf`. It has none of the exportR fixes above.
+- **webR** — `popup.js` stores settings in `chrome.storage.local` and injects `script.js` into the active tab.
