@@ -10,3 +10,4 @@ weekly/output.xlsx
 dist/
 build/
 .data/
+*.log

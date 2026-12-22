@@ -74,7 +74,7 @@ Users work in OneDrive-synced folders on files saved from Outlook.
 - Every COM call is slow. Query whole ranges, rows or columns instead of single cells, and touch `PageSetup` as little as possible.
 - Use `modules/folder_dialog.py` (ctypes) for multi-folder picking; pywin32 does not expose `IFileOpenDialog`. It must run off the Tk thread.
 - Missing-module and COM-threading errors often appear only in the packaged exe, so check COM or dependency changes in a PyInstaller build, not just from source.
-- The exe writes no log file (`log_config.py`), so errors must be shown in the UI. Running from source appends to the tracked `exportR/exportR.log`; leave it out of commits.
+- The exe writes no log file (`log_config.py`), so errors must be shown in the UI. Running from source writes `exportR/exportR.log`, which is git-ignored because it holds customer file paths and this repo is public.
 
 ## Other projects
 
