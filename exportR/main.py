@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from datetime import datetime, timedelta, time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk, simpledialog
+from tkinter import messagebox, ttk, simpledialog
 from tkcalendar import DateEntry
 import threading
 from collections import defaultdict
@@ -22,6 +22,7 @@ from modules import (
 from daily_invoice import get_data
 # from weekly_report import create_weekly_report
 from hs_code_check import run_hs_check
+from modules.folder_dialog import pick_folders
 from log_config import setup_logging
 from version import APP_NAME, VERSION
 import updater
@@ -103,7 +104,10 @@ def format_date_only(date_str):
 
 # pyinstaller --clean --onefile --noconsole --name eportR --add-data "resources/daily_template.xlsx;resources" --add-data "resources/logo.ico;resources" --icon=resources/logo.ico main.py
 
-def collect_daily_data(root, status_label=None):
+def collect_daily_data(root, status_label=None, problems=None):
+    """problems: list nhận tên thư mục/file không đọc được, để báo cho người dùng."""
+    if problems is None:
+        problems = []
     folders = [
         f for f in root.iterdir()
         if f.is_dir() and f.name.lower() not in ignore_folders
@@ -118,7 +122,7 @@ def collect_daily_data(root, status_label=None):
                 status_label.update_idletasks()
             logger.info(f"Processing folder ({i}/{len(folders)}): {folder.name}")
 
-            data = get_data(folder)
+            data = get_data(folder, problems)
             method = (data.get("method") or "Khác").strip().lower()
             if method in ("air", "sea"):
                 method = "air - sea"
@@ -127,6 +131,7 @@ def collect_daily_data(root, status_label=None):
 
         except Exception:
             logger.exception(f"Failed to process folder: {folder.name}")
+            problems.append(folder.name)
 
     result = {
         method: sorted(items, key=nvl_code_number)
@@ -143,6 +148,7 @@ def nvl_code_number(data):
 
 
 def export_excel(root, grouped, status_label=None):
+    """Lưu báo cáo của 1 thư mục ngày vào chính thư mục đó."""
     timestamp = datetime.now().strftime("%H%M%S")
     output_file = root / f"BC_{root.name}_{timestamp}.xlsx"
     template_path = get_resource_path("resources/daily_template.xlsx")
@@ -163,11 +169,34 @@ def folder_sort_key(f):
         return int(match.group())
     return float('inf')
 
-def choose_folder(entry):
-    folder = filedialog.askdirectory()
-    if folder:
+FOLDER_SEPARATOR = " | "  # "|" không thể có trong tên thư mục Windows
+
+
+def parse_folders(text):
+    parts = (part.strip() for part in text.split(FOLDER_SEPARATOR.strip()))
+    return list(dict.fromkeys(Path(part) for part in parts if part))
+
+
+def choose_folders(root, entry):
+    owner = int(root.wm_frame(), 16)
+
+    def show(folders):
         entry.delete(0, tk.END)
-        entry.insert(0, folder)
+        entry.insert(0, FOLDER_SEPARATOR.join(folders))
+
+    # Chạy ở luồng riêng: hộp thoại ngoài Tk trên luồng chính có thể làm crash khi after() chạy
+    def task():
+        try:
+            folders = pick_folders(owner, "Chọn thư mục (giữ Ctrl để chọn nhiều)")
+        except Exception as e:
+            logger.exception("Failed to open folder dialog")
+            message = f"Không mở được hộp thoại chọn thư mục: {e}"
+            root.after(0, lambda: messagebox.showerror("Lỗi", message, parent=root))
+            return
+        if folders:
+            root.after(0, show, folders)
+
+    threading.Thread(target=task, daemon=True).start()
 
 
 def run_app():
@@ -176,12 +205,12 @@ def run_app():
     root.title(f"{APP_NAME} v{VERSION} - Daily Report Tool")
     root.geometry("1000x650")
 
-    tk.Label(root, text="Selected Folder:").pack(pady=5)
+    tk.Label(root, text="Thư mục (chọn được nhiều):").pack(pady=5)
 
     folder_entry = tk.Entry(root, width=80)
     folder_entry.pack(pady=5)
 
-    tk.Button(root, text="Browse", command=lambda: choose_folder(folder_entry)).pack(pady=5)
+    tk.Button(root, text="Browse", command=lambda: choose_folders(root, folder_entry)).pack(pady=5)
 
     # ✅ Report type selection
     report_type = tk.StringVar(value="daily")
@@ -293,7 +322,7 @@ def run_app():
         tk.Radiobutton(frame, text="SNVV", variable=report_type, value="snvv",
                        command=on_type_change).pack(side="left", padx=10)
 
-    status_label = tk.Label(root, text="Status: Idle", fg="blue")
+    status_label = tk.Label(root, text="Status: Idle", fg="blue", wraplength=950)
     status_label.pack(pady=10)
 
     run_button = tk.Button(root, text="Thực hiện")
@@ -492,12 +521,16 @@ def run_app():
 
     # Action buttons — hidden until data is ready
     action_frame = tk.Frame(root)
-    _state = {"grouped": None, "root_path": None}
+    _state = {"reports": []}  # [(thư mục ngày, grouped)]
 
     def on_excel():
         def task():
             try:
-                export_excel(_state["root_path"], _state["grouped"], status_label)
+                reports = _state["reports"]
+                for folder, grouped in reports:
+                    export_excel(folder, grouped, status_label)
+                if len(reports) > 1:
+                    status_label.config(text=f"✅ Đã lưu {len(reports)} file, mỗi file trong thư mục của nó.")
             except Exception as e:
                 logger.exception("Failed to export Excel report")
                 status_label.config(text=f"❌ Lỗi xuất file: {e}", fg="red")
@@ -651,8 +684,7 @@ def run_app():
         root.after(0, lambda: add_hs_row(file_path, highlighted_count))
 
 
-    def populate_table(grouped):
-        tree.delete(*tree.get_children())
+    def add_table_rows(grouped):
         for method, items in grouped.items():
             for data in items:
                 if data.get("declareCode") is None:
@@ -667,11 +699,12 @@ def run_app():
                 ]
                 tree.insert("", "end", values=row)
 
-    def show_actions(root_path, grouped):
-        _state["root_path"] = root_path
-        _state["grouped"] = grouped
+    def show_actions(reports):
+        _state["reports"] = reports
         action_frame.pack(pady=6)
-        populate_table(grouped)
+        tree.delete(*tree.get_children())
+        for _, grouped in reports:
+            add_table_rows(grouped)
         table_frame.pack(pady=6, padx=10, fill="both", expand=True)
 
     def hide_actions():
@@ -691,20 +724,31 @@ def run_app():
         hs_frame.pack(pady=6, padx=10, fill="both", expand=True)
 
     def start_process():
-        folder_path = folder_entry.get()
+        folders = parse_folders(folder_entry.get())
         selected_type = report_type.get()
 
-        if folder_path:
+        missing = [str(f) for f in folders if not f.is_dir()]
+        if missing:
+            status_label.config(text=f"❌ Không tìm thấy thư mục: {', '.join(missing)}", fg="red")
+        elif folders:
             hide_actions()
             run_button.config(state="disabled")
+            status_label.config(fg="blue")
 
             def task():
                 try:
                     if selected_type == "daily":
-                        grouped = collect_daily_data(Path(folder_path), status_label)
-                        # print(grouped)
-                        status_label.config(text="✅ Đã xử lý xong. Chọn hành động tiếp theo.")
-                        root.after(0, lambda: show_actions(Path(folder_path), grouped))
+                        problems = []
+                        reports = [(f, collect_daily_data(f, status_label, problems)) for f in folders]
+                        if problems:
+                            more = ", …" if len(problems) > 3 else ""
+                            status_label.config(
+                                text=f"⚠️ Đã xử lý xong, {len(problems)} mục không đọc được: "
+                                     + ", ".join(problems[:3]) + more,
+                                fg="red")
+                        else:
+                            status_label.config(text="✅ Đã xử lý xong. Chọn hành động tiếp theo.")
+                        root.after(0, lambda: show_actions(reports))
                     # elif selected_type == "weekly":
                     #     from_date = from_entry.get()
                     #     to_date = to_entry.get()
@@ -714,11 +758,11 @@ def run_app():
                     elif selected_type == "hscheck":
                         status_label.config(text="🔍 Đang quét file CARGOES_LIST…")
                         root.after(0, show_hs_results)
-                        run_hs_check(Path(folder_path), status_label, row_callback=insert_hs_row)
+                        run_hs_check(folders, status_label, row_callback=insert_hs_row)
                     elif selected_type == "ctu":
                         status_label.config(text="🖨️ Đang in CTU…")
                         root.after(0, show_ctu_results)
-                        run_ctu_batch(Path(folder_path), status_label, row_callback=insert_ctu_row)
+                        run_ctu_batch(folders, status_label, row_callback=insert_ctu_row)
                 except Exception as e:
                     logger.exception("Failed to run report")
                     status_label.config(text=f"❌ Lỗi: {e}", fg="red")

@@ -3,6 +3,16 @@ import re
 import os
 
 def find_values(filename, patterns):
+    # Opening is slow, and makes OneDrive download online-only files: skip
+    # files whose name matches no pattern.
+    base = os.path.splitext(os.path.basename(filename))[0]
+    if not any(
+        cfg.get("files") is None
+        or any(re.search(p, base, re.IGNORECASE) for p in cfg["files"])
+        for cfg in patterns.values()
+    ):
+        return {k: None for k in patterns}
+
     wb = load_workbook(filename, data_only=True)
 
     compiled = {}

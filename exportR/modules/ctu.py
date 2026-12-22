@@ -1,24 +1,17 @@
 import logging
-import os
+import shutil
+import tempfile
 from pathlib import Path
 
 import win32com.client
 from PyPDF2 import PdfReader
 
+from .files import retry_locked
+
 logger = logging.getLogger("exportR." + __name__)
 
 
-def clear_mark_of_the_web(file):
-    # Outlook saves attachments with a Zone.Identifier tag. Excel then opens
-    # them in Protected View and Workbooks.Open returns None.
-    try:
-        os.remove(f"{file}:Zone.Identifier")
-    except OSError:
-        pass
-
-
 def open_workbook(excel, file):
-    clear_mark_of_the_web(file)
     wb = excel.Workbooks.Open(
         str(file),
         UpdateLinks=0,
@@ -52,10 +45,25 @@ def hide_dimension_column(sheet):
 
 
 def print_pdf(excel, file):
+    # Work on a local copy. In a OneDrive folder, Excel AutoSave could write the
+    # hidden column and moved sheets back to the source; syncing can lock files;
+    # and long paths break Excel. The copy also drops the Outlook tag that
+    # triggers Protected View.
     output_pdf = file.with_name("CIPL.pdf")
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        local = Path(tmp) / file.name
+        local_pdf = Path(tmp) / output_pdf.name
+        retry_locked(shutil.copyfile, file, local)
+        wb = open_workbook(excel, local)
+        try:
+            export_pdf(wb, local_pdf)
+        finally:
+            wb.Close(False)
+        retry_locked(shutil.copyfile, local_pdf, output_pdf)
+    return output_pdf
 
-    wb = open_workbook(excel, file)
 
+def export_pdf(wb, output_pdf):
     all_sheets = [sheet.Name for sheet in wb.Worksheets if sheet.Visible == -1]
 
     ordered = []
@@ -89,25 +97,24 @@ def print_pdf(excel, file):
         OpenAfterPublish=False,
     )
 
-    wb.Close(False)
-    return output_pdf
 
-
-def run_ctu_batch(root_folder, status_label=None, row_callback=None):
-    root_folder = Path(root_folder)
-    files = [
-        f for f in root_folder.rglob("*.xls*")
+def run_ctu_batch(root_folders, status_label=None, row_callback=None):
+    # dict.fromkeys: a folder and its parent may both be selected
+    files = list(dict.fromkeys(
+        f for root in root_folders for f in Path(root).rglob("*.xls*")
         if "合同_发票_箱单" in f.name and not f.name.startswith("~$")
-    ]
+    ))
 
     excel = None
     processed = 0
     failed = 0
 
     try:
-        excel = win32com.client.Dispatch("Excel.Application")
+        # DispatchEx: always our own Excel, never the one the user is working in
+        excel = win32com.client.DispatchEx("Excel.Application")
         excel.Visible = False
         excel.DisplayAlerts = False
+        excel.AutomationSecurity = 3  # never run macros from emailed files
 
         for idx, file in enumerate(files, 1):
             if status_label:
@@ -135,7 +142,7 @@ def run_ctu_batch(root_folder, status_label=None, row_callback=None):
                 logger.exception("Failed to quit Excel")
 
     if failed:
-        summary = f"⚠️ Done. Printed {processed} file(s), {failed} file(s) lỗi — xem log."
+        summary = f"⚠️ Done. Printed {processed} file(s), {failed} file(s) lỗi — xem cột Status."
         if status_label:
             status_label.config(text=summary, fg="red")
     else:

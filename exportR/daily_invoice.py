@@ -1,3 +1,4 @@
+import os
 import re
 import logging
 from collections import Counter
@@ -72,7 +73,7 @@ patterns = {
     },
 }
 
-def get_data(daily_invoice_folder):
+def get_data(daily_invoice_folder, problems):
     # folder = r"C:\Users\datnt4\Documents\06.04\1. NVL - 9365 - E20260403058  - LENOVOVN20260406003 - 6.4.2026 - GC - 2PK - E11- TRUCK"
     folder = str(daily_invoice_folder)
 
@@ -98,6 +99,7 @@ def get_data(daily_invoice_folder):
             values = find_values(f, patterns)
         except Exception:
             logger.exception(f"Failed to read values from file: {f}")
+            problems.append(os.path.basename(f))
             continue
             
         if values["declareCode"]:
