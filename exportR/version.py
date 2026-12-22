@@ -1,2 +1,2 @@
 APP_NAME = "Poppico"
-VERSION = "2.1"
+VERSION = "2.2"

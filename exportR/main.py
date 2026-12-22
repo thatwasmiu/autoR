@@ -356,6 +356,21 @@ def run_app():
     update_button = tk.Button(root, text="🔄 Cập nhật", command=on_update)
     update_button.place(relx=1.0, x=-10, y=10, anchor="ne")
 
+    # Tự kiểm tra khi mở app; lỗi mạng thì im lặng, người dùng vẫn bấm nút được
+    def auto_check():
+        def task():
+            try:
+                update = updater.check_for_update()
+                if update:
+                    root.after(0, lambda: update_button.config(
+                        text=f"🔔 Có bản mới v{update['version']}", bg="#ffd43b"))
+            except Exception as e:
+                logger.debug(f"Auto update check failed: {e}")
+
+        threading.Thread(target=task, daemon=True).start()
+
+    root.after(1000, auto_check)
+
     # Nguồn mã HS: cấu hình đi kèm app hoặc bản đồng bộ từ Google Sheet
     hs_source_label = tk.Label(hs_config_frame, text="", fg="gray")
     hs_source_label.pack(pady=2)
