@@ -1,6 +1,11 @@
-from openpyxl import load_workbook
-import re
+import io
 import os
+import re
+from pathlib import Path
+
+from openpyxl import load_workbook
+
+from .files import retry_locked
 
 def find_values(filename, patterns):
     # Opening is slow, and makes OneDrive download online-only files: skip
@@ -13,7 +18,8 @@ def find_values(filename, patterns):
     ):
         return {k: None for k in patterns}
 
-    wb = load_workbook(filename, data_only=True)
+    # Read in one go: OneDrive may lock the file for a moment while syncing
+    wb = load_workbook(io.BytesIO(retry_locked(Path(filename).read_bytes)), data_only=True)
 
     compiled = {}
 

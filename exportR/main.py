@@ -1242,12 +1242,11 @@ def run_app():
     def add_table_rows(grouped):
         for method, items in grouped.items():
             for data in items:
-                if data.get("declareCode") is None:
-                    continue
+                # Lô chưa có số TK không vào file Excel, nhưng phải hiện ở đây để người dùng biết
                 row = [
                     method.upper(),
                     data.get("nvlCode", ""),
-                    data.get("declareCode", ""),
+                    data.get("declareCode") or "⚠️ Không có số TK",
                     format_date_only(data.get("date")),
                     format_route_type(data.get("routeType"), data.get("date")),
                     data.get("internalCode", ""),

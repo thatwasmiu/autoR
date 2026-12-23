@@ -8,6 +8,7 @@ from modules import (
     find_values,
     find_excel_files,
     get_codes,
+    describe_error,
 )
 
 logger = logging.getLogger("exportR." + __name__)
@@ -97,9 +98,9 @@ def get_data(daily_invoice_folder, problems):
         
         try:
             values = find_values(f, patterns)
-        except Exception:
+        except Exception as e:
             logger.exception(f"Failed to read values from file: {f}")
-            problems.append(os.path.basename(f))
+            problems.append(f"{os.path.basename(f)} ({describe_error(e, f)})")
             continue
             
         if values["declareCode"]:
