@@ -26,7 +26,7 @@ from .ctu import (
     normalize_configs,
     parse_saved_configs,
 )
-from .settings import get_setting, set_setting
+from .settings import get_secret, get_setting, set_secret, set_setting
 from .errors import describe_error
 from .attach import (
     attach_files_to_pdf,

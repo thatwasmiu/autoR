@@ -19,7 +19,9 @@ from modules import (
     FULL,
     normalize_configs,
     parse_saved_configs,
+    get_secret,
     get_setting,
+    set_secret,
     set_setting,
     attach_files_to_pdf,
     AttachError,
@@ -39,6 +41,7 @@ from daily_invoice import get_data
 # from weekly_report import create_weekly_report
 from hs_code_check import run_hs_check
 from modules.folder_dialog import pick_folders
+from modules.so_dinh_danh import KINDS, TARGETS, run_batch as issue_numbers
 from log_config import setup_logging
 from version import APP_NAME, VERSION
 import updater
@@ -404,6 +407,106 @@ def run_app():
         next((on for name, on in saved_configs if is_full(name)), True))
     set_config_rows([(name, on) for name, on in saved_configs if not is_full(name)])
 
+    # ✅ Cấu hình số định danh (chỉ hiện ở mode Số định danh)
+    SDD_MAX = 50   # mỗi loại — chặn gõ nhầm, vì mỗi số là số thật
+    # Mặc định giống webR (webR/formConfig.js, popup.js); sau đó nhớ giá trị dùng lần trước
+    SDD_DEFAULT_COUNTS = {"Nhập khẩu": 30}
+    SDD_DEFAULT_TAX_CODE = "4601609273"
+    SDD_DEFAULT_USERNAME = "docs.halong@gmail.com"
+    SDD_DEFAULT_SCRIPT_URL = ("https://script.google.com/macros/s/AKfycby_XxGnTT1NjgSS_rF27FIVZLSw9NHO2uihMrAqc"
+                              "-Kvoy-jBHSer-JEW0-HdlgXnR22Vg/exec")
+    sdd_config_frame = tk.Frame(root)
+    sdd_stop = threading.Event()
+
+    for row, text in enumerate(("Số lượng:", "Đối tượng:", "MST xin cấp:", "Apps Script URL:", "Đăng nhập hải quan:")):
+        tk.Label(sdd_config_frame, text=text).grid(row=row, column=0, sticky="e", padx=(0, 6), pady=2)
+    sdd_count_row, sdd_target_row, sdd_tax_row = (tk.Frame(sdd_config_frame) for _ in range(3))
+    for row, holder in enumerate((sdd_count_row, sdd_target_row, sdd_tax_row)):
+        holder.grid(row=row, column=1, sticky="w", pady=2)
+
+    sdd_counts = {}
+    saved_counts = get_setting("sdd_counts") or SDD_DEFAULT_COUNTS
+    for kind in KINDS:
+        tk.Label(sdd_count_row, text=kind).pack(side="left")
+        sdd_counts[kind] = tk.Spinbox(sdd_count_row, from_=0, to=SDD_MAX, width=4)
+        sdd_counts[kind].delete(0, "end")
+        sdd_counts[kind].insert(0, saved_counts.get(kind, 0))
+        sdd_counts[kind].pack(side="left", padx=(4, 14))
+
+    sdd_target = tk.StringVar(value=get_setting("sdd_target") or TARGETS[0])
+    for target in TARGETS:
+        tk.Radiobutton(sdd_target_row, text=target, variable=sdd_target, value=target).pack(side="left")
+
+    sdd_tax_entry = tk.Entry(sdd_tax_row, width=18)
+    saved_tax_code = get_setting("sdd_tax_code")   # "" = người dùng cố ý để trống
+    sdd_tax_entry.insert(0, SDD_DEFAULT_TAX_CODE if saved_tax_code is None else saved_tax_code)
+    sdd_tax_entry.pack(side="left")
+    tk.Label(sdd_tax_row, text="(để trống = MST của tài khoản đăng nhập)", fg="gray").pack(side="left", padx=6)
+
+    sdd_url_entry = tk.Entry(sdd_config_frame, width=70)
+    sdd_url_entry.insert(0, get_setting("sdd_script_url") or SDD_DEFAULT_SCRIPT_URL)
+    sdd_url_entry.grid(row=3, column=1, sticky="w", pady=2)
+
+    # Chỉ để điền sẵn vào trang đăng nhập. Mật khẩu chỉ lưu khi tick "Nhớ mật khẩu", và được Windows mã hoá
+    sdd_login_row = tk.Frame(sdd_config_frame)
+    sdd_login_row.grid(row=4, column=1, sticky="w", pady=2)
+    sdd_user_entry = tk.Entry(sdd_login_row, width=24)
+    sdd_user_entry.insert(0, get_setting("sdd_username", SDD_DEFAULT_USERNAME))
+    sdd_password_entry = tk.Entry(sdd_login_row, width=18, show="•")
+    for text, entry in (("Tài khoản", sdd_user_entry), ("Mật khẩu", sdd_password_entry)):
+        tk.Label(sdd_login_row, text=text).pack(side="left")
+        entry.pack(side="left", padx=(4, 10))
+    saved_password = get_secret("sdd_password")
+    sdd_password_entry.insert(0, saved_password)
+    sdd_remember = tk.BooleanVar(value=bool(saved_password))
+    tk.Checkbutton(sdd_login_row, text="Nhớ mật khẩu", variable=sdd_remember,   # bỏ tick là xoá ngay
+                   command=lambda: sdd_remember.get() or set_secret("sdd_password", "")).pack(side="left")
+    tk.Label(sdd_login_row, text="(để trống = tự nhập)", fg="gray").pack(side="left")
+
+    def on_sdd_stop():
+        sdd_stop.set()
+        sdd_stop_button.config(state="disabled", text="Đang dừng…")
+
+    sdd_stop_button = tk.Button(sdd_config_frame, text="■ Dừng", width=12, state="disabled", command=on_sdd_stop)
+    sdd_stop_button.grid(row=5, column=1, sticky="w", pady=(2, 0))
+
+    def confirm_sdd():
+        """(loại hàng của từng số cần cấp, đối tượng, MST, URL, tài khoản). None nếu nhập sai hoặc không đồng ý."""
+        try:
+            counts = {kind: int(box.get() or 0) for kind, box in sdd_counts.items()}
+        except ValueError:
+            counts = {"": -1}
+        if not all(0 <= n <= SDD_MAX for n in counts.values()):
+            status_label.config(text=f"❌ Số lượng mỗi loại phải là số từ 0 đến {SDD_MAX}.", fg="red")
+            return None
+        kinds = [kind for kind, n in counts.items() for _ in range(n)]
+        if not kinds:
+            status_label.config(text="❌ Chưa nhập số lượng cần cấp.", fg="red")
+            return None
+        script_url = sdd_url_entry.get().strip() or SDD_DEFAULT_SCRIPT_URL   # để trống = mặc định, như webR
+        if not script_url.startswith("https://"):
+            status_label.config(text="❌ Apps Script URL phải bắt đầu bằng https://", fg="red")
+            return None
+        lines = "\n".join(f"   • {n} {kind}" for kind, n in counts.items() if n)
+        tax_code = sdd_tax_entry.get().strip()
+        if not messagebox.askyesno("Cấp số định danh", (
+                f"Sẽ xin cấp {len(kinds)} số THẬT trên hệ thống hải quan:\n{lines}\n"
+                f"Đối tượng: {sdd_target.get()}\nMST: {tax_code or 'của tài khoản đăng nhập'}\n\n"
+                "Mỗi số được gửi lên Google Sheet ngay khi cấp.\n"
+                "Số đã cấp không hoàn lại được. Tiếp tục?"), parent=root):
+            return None
+        set_setting("sdd_target", sdd_target.get())
+        set_setting("sdd_tax_code", tax_code)
+        set_setting("sdd_counts", counts)
+        set_setting("sdd_script_url", None if script_url == SDD_DEFAULT_SCRIPT_URL else script_url)
+        user, password = sdd_user_entry.get().strip(), sdd_password_entry.get()
+        set_setting("sdd_username", user)
+        try:
+            set_secret("sdd_password", password if sdd_remember.get() else "")
+        except Exception:   # không lưu được thì vẫn chạy, lần sau nhập lại
+            logger.exception("Could not remember the password")
+        return kinds, sdd_target.get(), tax_code, script_url, (user, password) if user and password else None
+
     from_frame = tk.Frame(week_frame)
     from_frame.pack(side="left", padx=10)
 
@@ -506,6 +609,11 @@ def run_app():
         else:
             ctu_config_frame.pack_forget()
 
+        if report_type.get() == "sdd":
+            sdd_config_frame.pack(before=status_label, pady=5)
+        else:
+            sdd_config_frame.pack_forget()
+
         if report_type.get() == "snvv":
             hide_actions()
             run_button.pack_forget()
@@ -526,6 +634,9 @@ def run_app():
                    command=on_type_change).pack(side="left", padx=10)
 
     tk.Radiobutton(frame, text="CTU", variable=report_type, value="ctu",
+                   command=on_type_change).pack(side="left", padx=10)
+
+    tk.Radiobutton(frame, text="Số định danh", variable=report_type, value="sdd",
                    command=on_type_change).pack(side="left", padx=10)
 
     # 🎂 Chỉ hiện vào ngày 11/10
@@ -779,6 +890,7 @@ def run_app():
     table_frame.grid_columnconfigure(0, weight=1)
 
     def on_cell_click(event):
+        tree = event.widget
         if tree.identify_region(event.x, event.y) != "cell":
             return
         row_id = tree.identify_row(event.y)
@@ -789,9 +901,9 @@ def run_app():
         tree.focus(row_id)
 
         col_index = int(col_id.replace("#", "")) - 1
-        if not (0 <= col_index < len(table_columns)):
+        if not (0 <= col_index < len(tree["columns"])):
             return
-        value = tree.set(row_id, table_columns[col_index])
+        value = tree.set(row_id, tree["columns"][col_index])
         root.clipboard_clear()
         root.clipboard_append(str(value))
         status_label.config(text=f"📋 Đã copy: {value}", fg="blue")
@@ -1239,6 +1351,48 @@ def run_app():
         root.after(0, lambda: add_hs_row(file_path, highlighted_count))
 
 
+    # Kết quả cấp số định danh — bấm vào ô để copy như bảng Daily
+    sdd_frame = tk.Frame(root)
+    # Chỉ hiện khi có số chưa gửi được lên Google Sheet
+    sdd_open_button = tk.Button(sdd_frame, text="📄 Mở file số chưa gửi", command=lambda: open_path(_state["sdd_path"]))
+    sdd_tree = ttk.Treeview(sdd_frame, show="headings", height=12,
+                            columns=("stt", "code", "kind", "target", "taxCode", "issuedAt"))
+    for col, text, width in (("stt", "STT", 50), ("code", "Số định danh", 180), ("kind", "Loại hàng hóa", 120),
+                             ("target", "Đối tượng", 100), ("taxCode", "MST", 130), ("issuedAt", "Ngày cấp", 160)):
+        sdd_tree.heading(col, text=text)
+        sdd_tree.column(col, width=width, anchor="w")
+    sdd_scroll = ttk.Scrollbar(sdd_frame, orient="vertical", command=sdd_tree.yview)
+    sdd_tree.configure(yscrollcommand=sdd_scroll.set)
+    sdd_scroll.pack(side="right", fill="y")
+    sdd_tree.pack(side="left", fill="both", expand=True)
+    sdd_tree.bind("<Button-1>", on_cell_click)
+
+    def set_status(text, color="blue"):
+        root.after(0, lambda: status_label.config(text=text, fg=color))
+
+    def add_sdd_row(number):
+        item = sdd_tree.insert("", "end", values=[
+            len(sdd_tree.get_children()) + 1, number["code"], number["kind"], number["target"],
+            number["taxCode"], number["issuedAt"]])
+        sdd_tree.see(item)
+
+    def start_sdd():
+        sdd_stop.clear()
+        sdd_stop_button.config(state="normal")
+        sdd_open_button.pack_forget()
+        sdd_frame.pack(pady=6, padx=10, fill="both", expand=True)
+
+    def finish_sdd(sent, path, problem, wanted):
+        sdd_stop_button.config(state="disabled", text="■ Dừng")
+        done = f"Đã cấp {len(sdd_tree.get_children())}/{wanted} số, Apps Script đã nhận {sent} số."
+        if path:
+            _state["sdd_path"] = str(path)
+            sdd_open_button.pack(before=sdd_scroll, pady=(0, 6))
+        if problem:
+            status_label.config(text=f"⚠️ {problem}\n{done}", fg="red")
+        else:
+            status_label.config(text=f"✅ {done}", fg="blue")
+
     def add_table_rows(grouped):
         for method, items in grouped.items():
             for data in items:
@@ -1269,6 +1423,8 @@ def run_app():
         clear_ctu_rows()
         hs_frame.pack_forget()
         clear_hs_rows()
+        sdd_frame.pack_forget()
+        sdd_tree.delete(*sdd_tree.get_children())
 
     def show_ctu_results():
         ctu_frame.pack(pady=6, padx=10, fill="both", expand=True)
@@ -1280,6 +1436,8 @@ def run_app():
         folders = parse_folders(folder_entry.get())
         selected_type = report_type.get()
 
+        if selected_type == "sdd":
+            folders = []   # mode này gửi lên Google Sheet, không dùng thư mục
         missing = [str(f) for f in folders if not f.is_dir()]
         if missing:
             status_label.config(text=f"❌ Không tìm thấy thư mục: {', '.join(missing)}", fg="red")
@@ -1300,7 +1458,13 @@ def run_app():
             set_setting("ctu_file_key", ctu_file_key)
             set_setting("ctu_print_configs", dump_config_rows())
 
-        if folders:
+        sdd_args = None
+        if selected_type == "sdd":
+            sdd_args = confirm_sdd()
+            if not sdd_args:
+                return
+
+        if folders or sdd_args:
             hide_actions()
             run_button.config(state="disabled")
             status_label.config(fg="blue")
@@ -1336,6 +1500,12 @@ def run_app():
                                       row_callback=insert_ctu_row,
                                       file_key=ctu_file_key,
                                       print_configs=ctu_print_configs)
+                    elif selected_type == "sdd":
+                        root.after(0, start_sdd)
+                        result = issue_numbers(
+                            *sdd_args, on_status=set_status,
+                            on_number=lambda number: root.after(0, add_sdd_row, number), stop=sdd_stop)
+                        root.after(0, finish_sdd, *result, len(sdd_args[0]))
                 except Exception as e:
                     logger.exception("Failed to run report")
                     status_label.config(text=f"❌ Lỗi: {e}", fg="red")
