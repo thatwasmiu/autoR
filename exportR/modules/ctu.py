@@ -487,18 +487,30 @@ def _add_signs(sheet, signs, limit):
 
 
 def _fit_one_page(sheet):
+    excel = sheet.Application
     setup = sheet.PageSetup
-    setup.Orientation = 1
-    setup.Zoom = False
-    setup.FitToPagesWide = 1
-    setup.FitToPagesTall = 1
-    setup.CenterHorizontally = True
     margin = 28  # point, ~1cm
-    setup.LeftMargin = setup.RightMargin = margin
+    settings = {"Orientation": 1, "Zoom": False, "FitToPagesWide": 1, "FitToPagesTall": 1,
+                "CenterHorizontally": True, "LeftMargin": margin, "RightMargin": margin}
     if not any((setup.LeftHeader, setup.CenterHeader, setup.RightHeader)):
-        setup.TopMargin = margin
+        settings["TopMargin"] = margin
     if not any((setup.LeftFooter, setup.CenterFooter, setup.RightFooter)):
-        setup.BottomMargin = margin
+        settings["BottomMargin"] = margin
+
+    def apply():
+        for name, value in settings.items():
+            setattr(setup, name, value)
+
+    # Mỗi thuộc tính là 1 lần Excel hỏi máy in: gom lại gửi 1 lần nhanh hơn ~4 lần
+    try:
+        excel.PrintCommunication = False
+        try:
+            apply()
+        finally:
+            excel.PrintCommunication = True
+    except Exception:  # vd máy không có máy in
+        logger.exception(f"Could not batch the page setup of sheet '{sheet.Name}'")
+        apply()
 
 
 def _job_sheets(config, visible, lookup):

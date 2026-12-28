@@ -6,7 +6,6 @@ from pathlib import Path
 from datetime import datetime, timedelta, time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk, simpledialog, font as tkfont
-from tkcalendar import DateEntry
 import threading
 from collections import defaultdict
 
@@ -38,7 +37,6 @@ from modules import (
     reset_hs_codes,
 )
 from daily_invoice import get_data
-# from weekly_report import create_weekly_report
 from hs_code_check import run_hs_check
 from modules import signs as sign_images
 from modules.ctu import NO_PICTURE, SIGN_ADDED
@@ -303,14 +301,7 @@ def run_app():
     frame = tk.Frame(root)
     frame.pack()
 
-    # ✅ Get current week range (Mon → Sun)
     today = datetime.today()
-    start_of_week = today - timedelta(days=today.weekday())   # Monday
-    end_of_week = start_of_week + timedelta(days=6)           # Sunday
-
-
-    # ✅ Week selector (placed BEFORE Run button)
-    week_frame = tk.Frame(root)
 
     # ✅ HS code source row (shown only for HS Check)
     hs_config_frame = tk.Frame(root)
@@ -596,22 +587,6 @@ def run_app():
             logger.exception("Could not remember the password")
         return kinds, sdd_target.get(), tax_code, script_url, (user, password) if user and password else None
 
-    from_frame = tk.Frame(week_frame)
-    from_frame.pack(side="left", padx=10)
-
-    tk.Label(from_frame, text="From Date:").pack()
-    from_entry = DateEntry(from_frame, width=18, date_pattern="dd/mm/yyyy")
-    from_entry.set_date(start_of_week)
-    from_entry.pack(pady=2)
-
-    to_frame = tk.Frame(week_frame)
-    to_frame.pack(side="left", padx=10)
-
-    tk.Label(to_frame, text="To Date:").pack()
-    to_entry = DateEntry(to_frame, width=18, date_pattern="dd/mm/yyyy")
-    to_entry.set_date(end_of_week) 
-    to_entry.pack(pady=2)
-
     # 🎂 Bánh kem SNVV — hiện ngay trong cửa sổ chính, thay chỗ nút "Thực hiện"
     first = cake_frame(0)
     CAKE_COLS = max(sum(len(text) for text, _ in row) for row in first)
@@ -683,11 +658,6 @@ def run_app():
             cake_state["after_id"] = None
 
     def on_type_change():
-        if report_type.get() == "weekly":
-            week_frame.pack(before=status_label, pady=5)  # ✅ force position above button
-        else:
-            week_frame.pack_forget()
-
         if report_type.get() == "hscheck":
             hs_config_frame.pack(before=status_label, pady=5)
         else:
@@ -715,9 +685,6 @@ def run_app():
 
     tk.Radiobutton(frame, text="Daily", variable=report_type, value="daily",
                    command=on_type_change).pack(side="left", padx=10)
-
-    # tk.Radiobutton(frame, text="Weekly", variable=report_type, value="weekly",
-    #                command=on_type_change).pack(side="left", padx=10)
 
     tk.Radiobutton(frame, text="HS Check", variable=report_type, value="hscheck",
                    command=on_type_change).pack(side="left", padx=10)
@@ -1580,12 +1547,6 @@ def run_app():
                         else:
                             status_label.config(text="✅ Đã xử lý xong. Chọn hành động tiếp theo.")
                         root.after(0, lambda: show_actions(reports))
-                    # elif selected_type == "weekly":
-                    #     from_date = from_entry.get()
-                    #     to_date = to_entry.get()
-                    #     logger.debug(f"Weekly report range: {from_date} -> {to_date}")
-                    #     if (validate_date(from_date, to_date, status_label, run_button)):
-                    #         create_weekly_report(Path(folder_path), from_date, to_date, status_label)
                     elif selected_type == "hscheck":
                         status_label.config(text="🔍 Đang quét file CARGOES_LIST…")
                         root.after(0, show_hs_results)
@@ -1616,44 +1577,8 @@ def run_app():
 
     run_button.config(command=start_process)  
 
-    def close_picker(picker):
-        try:
-            if picker._top_cal.winfo_ismapped():
-                picker._top_cal.withdraw()
-        except:
-            pass
-
-    def on_click(event):
-        if event.widget not in (from_entry, to_entry):
-            close_picker(from_entry)
-            close_picker(to_entry)
-
-    root.bind_all("<Button-1>", on_click)
-
     on_type_change()   # CTU là mode mặc định — hiện sẵn khung cấu hình của nó
     root.mainloop()
-
-def validate_date(from_date, to_date, status_label, run_button): 
-        if not from_date or not to_date:
-            status_label.config(text="Please select both From and To dates!", fg="red")
-            run_button.config(state="normal")
-            return False
-
-        # parse & validate order
-        try:
-            from_dt = datetime.strptime(from_date, "%d/%m/%Y")
-            to_dt = datetime.strptime(to_date, "%d/%m/%Y")
-
-            if from_dt > to_dt:
-                status_label.config(text="From Date must be <= To Date!", fg="red")
-                run_button.config(state="normal")
-                return False
-        except ValueError:
-            status_label.config(text="Invalid date format! Use dd/mm/yyyy", fg="red")
-            run_button.config(state="normal")
-            return False
-        
-        return True  
 
 def get_weeks_of_year():
     today = datetime.now()

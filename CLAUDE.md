@@ -23,7 +23,7 @@ Windows-only automation tools for customs/logistics paperwork, mostly Tkinter GU
 cd exportR
 pip install -r requirements.txt
 python main.py
-python test_updater.py     # plain asserts, prints PASS; also test_settings.py, test_so_dinh_danh.py, test_ctu.py, test_ctu_signs.py
+python test_updater.py     # plain asserts, prints PASS; also test_settings.py, test_so_dinh_danh.py, test_ctu.py, test_ctu_signs.py, test_excel.py
 python build.py            # writes dist/Poppico.exe and dist/latest.json
 
 # Other projects, from the repo root
