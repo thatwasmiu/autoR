@@ -1,10 +1,11 @@
+import io
 import logging
 import os
 import shutil
 import tempfile
 from pathlib import Path
 
-from PyPDF2 import PdfReader
+from PyPDF2 import PdfReader, PdfWriter
 
 from .errors import describe_error
 from .files import retry_locked
@@ -161,20 +162,28 @@ class _TextMeasurer:
     def __init__(self, excel):
         self.excel = excel
         self.wb = None
+        self.widths = {}
 
     def width(self, text, font):
+        # Cùng 1 chữ hay lặp lại nhiều lần trong bảng: chỉ đo 1 lần
+        key = text, font.Name, font.Size, font.Bold, font.Italic
+        if key not in self.widths:
+            self.widths[key] = self._measure(*key)
+        return self.widths[key]
+
+    def _measure(self, text, name, size, bold, italic):
         if self.wb is None:
             self.wb = self.excel.Workbooks.Add()
         sheet = self.wb.Worksheets(1)
         cell = sheet.Cells(1, 1)
         cell.NumberFormat = "@"
         # Ô rich text nhiều font thì COM trả về None — giữ font mặc định
-        if font.Name:
-            cell.Font.Name = font.Name
-        if font.Size:
-            cell.Font.Size = font.Size
-        cell.Font.Bold = bool(font.Bold)
-        cell.Font.Italic = bool(font.Italic)
+        if name:
+            cell.Font.Name = name
+        if size:
+            cell.Font.Size = size
+        cell.Font.Bold = bool(bold)
+        cell.Font.Italic = bool(italic)
         cell.Value = text
         sheet.Columns(1).AutoFit()
         return sheet.Columns(1).Width
@@ -264,11 +273,16 @@ def _widen_clipped_text(sheet, measurer, box, first_col, last_col):
     # Mỗi lần hỏi Excel về 1 ô rất chậm: hỏi cỡ chữ theo dòng và bề rộng theo
     # cột, chỉ xét kỹ những ô có thể bị cắt. Cột chỉ nới ra nên số cũ vẫn an toàn.
     top, left, bottom, right = box
-    font_sizes = {r: _range(sheet, (r, left, r, right)).Font.Size
-                  for r in range(top, bottom + 1)}
+    # Dòng/cột mà mọi ô đều tự xuống dòng (WrapText) thì chữ không bao giờ bị cắt ngang.
+    wrapped_cols = {c for c in range(left, right + 1)
+                    if _range(sheet, (top, c, bottom, c)).WrapText is True}
+    rows = {r: _range(sheet, (r, left, r, right)) for r in range(top, bottom + 1)}
+    wrapped_rows = {r for r, row in rows.items() if row.WrapText is True}
+    font_sizes = {r: row.Font.Size for r, row in rows.items() if r not in wrapped_rows}
     widths = {c: sheet.Columns(c).Width for c in range(left, right + 1)}
     for r, c, value in list(_filled_cells(_range(sheet, box))):
-        if isinstance(value, str) and "\n" not in value:
+        if (isinstance(value, str) and "\n" not in value
+                and c not in wrapped_cols and r not in wrapped_rows):
             # Size là None khi dòng có nhiều cỡ chữ
             if font_sizes[r] and _surely_fits(value, font_sizes[r], widths[c]):
                 continue
@@ -276,6 +290,22 @@ def _widen_clipped_text(sheet, measurer, box, first_col, last_col):
                                           first_col, last_col)
             box = _union(box, (r, left, r, right))
     return box
+
+
+def _grow_clipped_rows(sheet, box):
+    """Tăng chiều cao dòng nếu chữ tự xuống dòng bị che bớt. Không bao giờ làm dòng thấp đi.
+    (Excel không tính được chiều cao cho ô gộp nên ô gộp giữ nguyên.)"""
+    _, left, _, right = box
+    for r in sorted({r for r, _, value in _filled_cells(_range(sheet, box)) if isinstance(value, str)}):
+        if _range(sheet, (r, left, r, right)).WrapText is False:
+            continue
+        row = sheet.Rows(r)
+        height = row.RowHeight
+        if not height:  # dòng đang ẩn
+            continue
+        row.AutoFit()
+        if row.RowHeight < height:
+            row.RowHeight = height
 
 
 # Ảnh rộng hơn mức này so với bảng là ảnh chụp màn hình dán nhầm: ảnh thật đo
@@ -367,6 +397,7 @@ def _tidy_sheet(sheet, measurer):
         # Chữ được tràn tự do, trừ khi vùng in đã đặt sẵn sẽ cắt nó
         limit = _box_of(area) if preset else (1, 1, sheet.Rows.Count, sheet.Columns.Count)
         box = _widen_clipped_text(sheet, measurer, box, limit[1], limit[3])
+        _grow_clipped_rows(sheet, box)  # sau khi nới cột: cột rộng hơn thì cần ít dòng hơn
         for shape in shapes:
             start, end = shape.TopLeftCell, shape.BottomRightCell
             box = _union(box, (start.Row, start.Column, end.Row, end.Column))
@@ -513,6 +544,16 @@ def _fit_one_page(sheet):
         apply()
 
 
+def _shows_page_number(sheet):
+    """Đầu/chân trang có số trang: "3 of 3" trong bản In Full phải là "1 of 1" khi in riêng."""
+    setup = sheet.PageSetup
+    if setup.DifferentFirstPageHeaderFooter or setup.OddAndEvenPagesHeaderFooter:
+        return True
+    texts = (setup.LeftHeader, setup.CenterHeader, setup.RightHeader,
+             setup.LeftFooter, setup.CenterFooter, setup.RightFooter)
+    return any(code in text.upper() for text in texts for code in ("&P", "&N"))
+
+
 def _job_sheets(config, visible, lookup):
     """Các sheet của 1 cấu hình, theo đúng thứ tự sẽ in."""
     wanted = parse_config(config)
@@ -594,13 +635,26 @@ def _print_local(excel, file, jobs, signs):
 
         results = []
         tidied = {}
+        printed = {}  # {tên sheet: trang PDF của nó}
         for config, output_pdf in jobs:
             try:
                 names = _job_sheets(config, visible, lookup)
                 if not names:
                     raise MissingSheetError(["(workbook không có sheet nào hiện)"])
                 local_pdf = file.with_name("export.pdf")
-                _export(wb, names, local_pdf, measurer, tidied, signs)
+                if all(name in printed for name in names):
+                    # Đã có trong PDF trước (vd In Full): lấy lại trang đó, khỏi chờ Excel
+                    writer = PdfWriter()
+                    for name in names:
+                        writer.add_page(printed[name])
+                    writer.write(str(local_pdf))
+                else:
+                    _export(wb, names, local_pdf, measurer, tidied, signs)
+                    pages = PdfReader(io.BytesIO(local_pdf.read_bytes())).pages
+                    if len(jobs) > 1 and len(pages) == len(names):  # đúng 1 trang/sheet
+                        printed.update((name, page) for name, page in zip(names, pages)
+                                       if name not in printed
+                                       and not _shows_page_number(wb.Worksheets(name)))
                 retry_locked(shutil.copyfile, local_pdf, output_pdf)
                 removed = {name: tidied[name][0] for name in names if tidied[name][0]}
                 unsigned = [f"{name} ({have}/{need})" for name in names
