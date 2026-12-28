@@ -1,0 +1,113 @@
+"""Run: python test_ctu_signs.py   (needs Microsoft Excel)"""
+import os
+import tempfile
+from pathlib import Path
+
+tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+os.environ["LOCALAPPDATA"] = tmp.name  # must be set before modules.settings is imported
+
+from openpyxl import Workbook
+from openpyxl.drawing.image import Image
+from openpyxl.styles import Alignment
+from PIL import Image as Picture, ImageDraw
+
+from modules import ctu, signs
+
+# The stored copy is cropped and its white paper is see-through; the user's file is left alone
+scan = Picture.new("RGB", (600, 400), "white")
+ImageDraw.Draw(scan).ellipse((100, 100, 300, 300), outline=(20, 60, 200), width=12)
+source = Path(tmp.name) / "scan.jpg"
+scan.save(source, quality=95)
+before = source.read_bytes()
+stored = signs.import_image(source)
+image = Picture.open(stored)
+assert source.read_bytes() == before and Path(stored).parent == signs.SIGN_DIR
+assert image.mode == "RGBA" and abs(image.width - 201) < 8 and abs(image.height - 201) < 8, image.size
+assert image.getpixel((100, 100))[3] == 0 and image.getpixel((100, 5))[3] == 255
+for bad in (Path(tmp.name) / "blank.png", Path(tmp.name) / "text.png"):
+    Picture.new("RGB", (50, 50), "white").save(bad) if bad.name == "blank.png" else bad.write_text("no")
+    try:
+        signs.import_image(bad)
+        assert False, bad
+    except ValueError as e:
+        assert str(e)
+assert [s["text"] for s in signs.DEFAULT_SIGNS] == [
+    "HQ TELECOM SINGAPORE PTE. LTD", "RQ TECHNOLOGY ELECTRONICS VIET NAM COMPANY LIMITED"]
+
+HQ, RQ = (s["text"] for s in signs.DEFAULT_SIGNS)
+folder = Path(tmp.name) / "shipment"
+folder.mkdir()
+wb = Workbook()
+wb.remove(wb.active)
+
+
+def add_sheet(name, hq_foot=None, rq_foot=None, signed=False, print_area=None):
+    """Both names are always in the header with an address below, like on an invoice."""
+    sheet = wb.create_sheet(name)
+    for column in "ABCDEF":
+        sheet.column_dimensions[column].width = 18
+    sheet["A1"], sheet["A2"], sheet["A3"] = f"Seller: {HQ}.", "1 Some Road, Singapore", "Tel: 1"
+    sheet["A4"], sheet["A5"], sheet["A6"] = f"Buyer: {RQ}", "Thai Nguyen", "Tel: 2"
+    for row in range(8, 16):
+        for column in range(1, 7):
+            sheet.cell(row, column, row * column)
+    if hq_foot:
+        sheet["A18"] = hq_foot
+    if rq_foot:
+        sheet.merge_cells("D18:F18")
+        sheet["D18"] = rq_foot
+        sheet["D18"].alignment = Alignment(horizontal="center")
+    if signed:
+        sheet.add_image(Image(source), "A19")
+        sheet._images[0].width, sheet._images[0].height = 100, 70
+    sheet.print_area = print_area
+
+
+add_sheet("Contract", HQ, "RQ Technology Electronics VIETNAM\nCompany Limited")  # other spacing and case
+add_sheet("Invoice", HQ, print_area="A1:F18")
+add_sheet("HeaderOnly")
+add_sheet("Signed", HQ, RQ, signed=True)
+file = folder / f"{ctu.DEFAULT_FILE_KEY}.xlsx"
+wb.save(file)
+original = file.read_bytes()
+
+placed = {}
+add_signs = ctu._add_signs
+
+
+def spy(sheet, chosen):
+    result = add_signs(sheet, chosen)
+    placed[sheet.Name] = [(s.TopLeftCell.Row, s.TopLeftCell.Column, round(s.Width), s.Left, s.Top) for s in sheet.Shapes]
+    placed[sheet.Name + " area"] = sheet.PageSetup.PrintArea
+    return result
+
+
+ctu._add_signs = spy
+
+
+def run(chosen):
+    rows = {}
+    summary = ctu.run_ctu_batch(
+        [folder], print_configs=["Contract", "Invoice", "HeaderOnly", "Signed"], signs=chosen,
+        row_callback=lambda excel_path, pdf, status, pages, config: rows.update({config: (status, pdf)}))
+    return rows, summary
+
+
+both = [{"text": HQ, "image": stored, "width": 7}, {"text": RQ, "image": stored, "width": 5}]
+rows, summary = run(both)
+assert rows["Contract"][0] == f"OK Page: 1\n⚠️ {ctu.SIGN_ADDED}: Contract (2/2) — kiểm tra lại", rows
+assert rows["Invoice"][0] == f"OK Page: 1\n⚠️ {ctu.SIGN_ADDED}: Invoice (1/2) — kiểm tra lại", rows
+assert rows["HeaderOnly"][0] == f"OK Page: 1\n⚠️ {ctu.NO_PICTURE}: HeaderOnly", rows
+assert rows["Signed"][0] == "OK Page: 1" and "Signed" not in placed, rows
+(row1, col1, width1, *_), (row2, col2, width2, left2, _) = placed["Contract"]
+assert (row1, col1, width1) == (19, 1, 198) and row2 == 19 and col2 >= 4 and width2 == 142, placed
+assert len(placed["Invoice"]) == 1 and placed["Invoice"][0][0] == 19 and not placed["HeaderOnly"], placed
+assert int(placed["Invoice area"].rsplit("$", 1)[1]) > 20, placed  # the page grew to show the stamp
+assert ctu.SIGN_ADDED.lower() in summary.lower() and ctu.NO_PICTURE.lower() in summary.lower(), summary
+assert file.read_bytes() == original, "the user's Excel file must not change"
+
+# Nothing chosen, picture gone or text empty: only warn, as before
+for chosen in ([], [{"text": HQ, "image": "", "width": 7}], [{"text": HQ, "image": tmp.name + "/gone.png", "width": 7}],
+               [{"text": " . ", "image": stored, "width": 7}]):
+    assert run(chosen)[0]["Contract"][0] == f"OK Page: 1\n⚠️ {ctu.NO_PICTURE}: Contract", chosen
+print("PASS")

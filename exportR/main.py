@@ -40,6 +40,8 @@ from modules import (
 from daily_invoice import get_data
 # from weekly_report import create_weekly_report
 from hs_code_check import run_hs_check
+from modules import signs as sign_images
+from modules.ctu import NO_PICTURE, SIGN_ADDED
 from modules.folder_dialog import pick_folders
 from modules.so_dinh_danh import KINDS, TARGETS, run_batch as issue_numbers
 from log_config import setup_logging
@@ -406,6 +408,91 @@ def run_app():
     ctu_full_item["on"].set(
         next((on for name, on in saved_configs if is_full(name)), True))
     set_config_rows([(name, on) for name, on in saved_configs if not is_full(name)])
+
+    # Chữ ký tự thêm vào sheet không có ảnh nào: mỗi dòng là 1 ảnh và chữ mà ảnh nằm
+    # dưới. Chưa chọn ảnh thì dòng đó không làm gì, sheet thiếu vẫn bị cảnh báo.
+    ctu_sign_on = tk.BooleanVar(value=get_setting("ctu_signs_on", True))
+    ctu_sign_frame = tk.LabelFrame(ctu_config_frame, labelwidget=tk.Checkbutton(
+        ctu_config_frame, text="Tự thêm chữ ký vào sheet bị thiếu", variable=ctu_sign_on))
+    ctu_sign_frame.grid(row=0, column=2, rowspan=3, sticky="n", padx=(16, 0))
+    ctu_sign_rows = tk.Frame(ctu_sign_frame)
+    ctu_sign_rows.pack(padx=6, pady=(2, 0))
+    ctu_sign_items = []   # [{"text": Entry, "width": Spinbox, "image": đường dẫn}]
+
+    def add_sign_row(sign):
+        row = tk.Frame(ctu_sign_rows)
+        row.pack(anchor="w", pady=2)
+        item = {"image": sign["image"]}
+        line = tk.Frame(row)
+        line.pack(side="left")
+        tk.Label(line, text="Nằm dưới chữ:").pack(anchor="w")
+        item["text"] = tk.Entry(line, width=42)
+        item["text"].insert(0, sign["text"])
+        item["text"].pack()
+
+        size = tk.Frame(row)
+        size.pack(side="left", padx=6)
+        tk.Label(size, text="Rộng (cm):").pack(anchor="w")
+        item["width"] = tk.Spinbox(size, from_=1, to=15, increment=0.5, width=5)
+        item["width"].delete(0, "end")
+        item["width"].insert(0, sign["width"])
+        item["width"].pack(anchor="w")
+
+        # Khung cố định để có ảnh hay chưa thì các dòng vẫn thẳng cột
+        holder = tk.Frame(row, width=100, height=44)
+        holder.pack(side="left")
+        holder.pack_propagate(False)
+        button = tk.Button(holder)
+        button.pack(fill="both", expand=True)
+
+        def show_image():
+            data = sign_images.preview(item["image"], (90, 36)) if item["image"] else None
+            item["photo"] = tk.PhotoImage(data=data) if data else ""   # giữ tham chiếu, không thì ảnh biến mất
+            button.config(image=item["photo"], text="🖼 Chọn ảnh…")
+
+        def choose():
+            path = filedialog.askopenfilename(parent=root, title="Chọn ảnh chữ ký / con dấu", filetypes=[
+                ("Ảnh", "*.png *.jpg *.jpeg *.bmp *.gif *.webp"), ("Tất cả", "*.*")])
+            if not path:
+                return
+            try:
+                item["image"] = sign_images.import_image(path)
+            except (ValueError, OSError) as e:
+                status_label.config(text=f"❌ {e}", fg="red")
+                return
+            show_image()
+            save_signs()
+
+        def remove():
+            ctu_sign_items.remove(item)
+            row.destroy()
+            ctu_sign_rows.config(height=1)   # dòng cuối bị xoá thì khung co lại
+
+        button.config(command=choose)
+        show_image()
+        tk.Button(row, text="✕", width=2, command=remove).pack(side="left", padx=(6, 0))
+        ctu_sign_items.append(item)
+
+    def save_signs():
+        """Lưu và trả về cấu hình chữ ký; None nếu có bề rộng không hợp lệ."""
+        signs = []
+        for item in ctu_sign_items:
+            try:
+                width = float(item["width"].get().replace(",", "."))
+            except ValueError:
+                width = 0
+            if not 1 <= width <= 15:
+                status_label.config(text="❌ Bề rộng chữ ký phải từ 1 đến 15 cm.", fg="red")
+                return None
+            signs.append({"text": item["text"].get().strip(), "image": item["image"], "width": width})
+        set_setting("ctu_signs", signs)
+        set_setting("ctu_signs_on", ctu_sign_on.get())
+        return signs if ctu_sign_on.get() else []
+
+    for sign in get_setting("ctu_signs", sign_images.DEFAULT_SIGNS):
+        add_sign_row(sign)
+    tk.Button(ctu_sign_frame, text="+ Thêm", width=10, command=lambda: add_sign_row(
+        {"text": "", "image": "", "width": sign_images.DEFAULT_WIDTH})).pack(anchor="w", padx=6, pady=(2, 6))
 
     # ✅ Cấu hình số định danh (chỉ hiện ở mode Số định danh)
     SDD_MAX = 50   # mỗi loại — chặn gõ nhầm, vì mỗi số là số thật
@@ -1019,11 +1106,16 @@ def run_app():
         widget.bind("<Leave>", hide)
         widget.bind("<Destroy>", hide)
 
+    row_background = ctu_frame.cget("background")
+
     def set_row_status(data, text):
         """Ghi status lên dòng: lỗi thì đỏ, cần kiểm tra lại thì cam. Text dài tự
         xuống dòng, không cắt chữ."""
         color = "red" if text.startswith("❌") else "#c2410c" if "⚠️" in text else "black"
-        data["status_label"].config(text=text, fg=color)
+        # Thiếu chữ ký số, hoặc chữ ký do app tự thêm, thì tô nền cho nổi hẳn
+        unsigned = NO_PICTURE in text or SIGN_ADDED in text
+        data["status_label"].config(text=text, fg="red" if unsigned else color,
+                                    bg="#ffe066" if unsigned else row_background)
 
     def open_path(path):
         if path and os.path.exists(path):
@@ -1454,6 +1546,9 @@ def run_app():
             if not ctu_print_configs:
                 status_label.config(text="❌ Chưa bật cấu hình in nào.", fg="red")
                 return
+            ctu_signs = save_signs()
+            if ctu_signs is None:
+                return
             # Nhớ lại cho lần mở app sau — nút "↺ Mặc định" xoá bản lưu này
             set_setting("ctu_file_key", ctu_file_key)
             set_setting("ctu_print_configs", dump_config_rows())
@@ -1499,7 +1594,8 @@ def run_app():
                         run_ctu_batch(folders, status_label,
                                       row_callback=insert_ctu_row,
                                       file_key=ctu_file_key,
-                                      print_configs=ctu_print_configs)
+                                      print_configs=ctu_print_configs,
+                                      signs=ctu_signs)
                     elif selected_type == "sdd":
                         root.after(0, start_sdd)
                         result = issue_numbers(

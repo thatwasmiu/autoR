@@ -1,4 +1,5 @@
 import logging
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -281,7 +282,12 @@ def _widen_clipped_text(sheet, measurer, box, first_col, last_col):
 PASTED_IMAGE_RATIO = 0.4
 # Và phải rộng hơn 9cm: sheet chỉ có 1 cột hẹp thì con dấu cũng vượt tỉ lệ trên.
 PASTED_IMAGE_MIN_WIDTH = 255  # point
-MSO_COMMENT, MSO_LINKED_PICTURE, MSO_PICTURE = 4, 11, 13
+MSO_COMMENT, MSO_GROUP, MSO_LINKED_PICTURE, MSO_PICTURE, MSO_GRAPHIC = 4, 6, 11, 13, 28
+
+# Cảnh báo sheet không có ảnh nào được in ra. main.py tô nền dòng có chữ này.
+NO_PICTURE = "Thiếu chữ ký số"
+SIGN_ADDED = "Đã tự thêm chữ ký"  # cũng được tô nền: người dùng phải xem lại
+POINTS_PER_CM = 72 / 2.54
 
 
 def _range(sheet, box):
@@ -372,6 +378,74 @@ def _tidy_sheet(sheet, measurer):
     return removed
 
 
+def _is_picture(shape):
+    if shape.Type == MSO_GROUP:
+        return any(_is_picture(item) for item in shape.GroupItems)
+    return shape.Type in (MSO_PICTURE, MSO_LINKED_PICTURE, MSO_GRAPHIC)
+
+
+def _lacks_picture(sheet):
+    """Sheet có nội dung nhưng không có ảnh (chữ ký số, con dấu) nào nằm trong
+    vùng in. Gọi sau _tidy_sheet: ảnh chụp màn hình đã bỏ không tính là chữ ký."""
+    try:
+        excel = sheet.Application
+        area = sheet.PageSetup.PrintArea
+        for shape in sheet.Shapes:
+            if shape.Visible and _is_picture(shape) and (not area or excel.Intersect(
+                    sheet.Range(shape.TopLeftCell, shape.BottomRightCell), sheet.Range(area)) is not None):
+                return False
+        return excel.WorksheetFunction.CountA(sheet.Cells) > 0
+    except Exception:
+        logger.exception(f"Could not look for a signature on sheet '{sheet.Name}'")
+        return True  # không kiểm tra được thì để người dùng tự xem lại
+
+
+def _plain(text):
+    """Chỉ giữ chữ và số: "VIET NAM", "Vietnam" và "PTE. LTD." viết kiểu nào cũng khớp."""
+    return "".join(ch for ch in str(text).casefold() if ch.isalnum())
+
+
+def usable_signs(signs):
+    return [s for s in signs or [] if _plain(s["text"]) and s["image"] and os.path.isfile(s["image"])]
+
+
+def _add_signs(sheet, signs):
+    """Đặt từng ảnh ngay dưới dòng chữ của nó. Trả về số ảnh đã thêm.
+
+    Tên công ty thường có ở cả đầu trang lẫn chỗ ký, nên lấy chỗ thấp nhất mà bên
+    dưới còn trống: ở đầu trang thì ngay dưới tên là địa chỉ.
+    """
+    cells = sorted(_filled_cells(sheet.UsedRange), reverse=True, key=lambda cell: cell[0])
+    count_filled = sheet.Application.WorksheetFunction.CountA
+    added = 0
+    for sign in signs:
+        wanted = _plain(sign["text"])
+        for r, c, value in cells:
+            if wanted not in _plain(value):
+                continue
+            cell = sheet.Cells(r, c)
+            name = cell.MergeArea
+            shape = sheet.Shapes.AddPicture(sign["image"], False, True, 0, 0, -1, -1)
+            shape.LockAspectRatio = True
+            shape.Width = sign["width"] * POINTS_PER_CM
+            left = name.Left
+            if cell.HorizontalAlignment == XL_CENTER:
+                left += (name.Width - shape.Width) / 2
+            shape.Left, shape.Top = max(0, left), name.Top + name.Height + 1
+            covered = sheet.Range(shape.TopLeftCell, shape.BottomRightCell)
+            if count_filled(covered):
+                shape.Delete()
+                continue
+            preset = sheet.PageSetup.PrintArea
+            if preset and sheet.Range(preset).Areas.Count == 1:
+                box = _union(_box_of(sheet.Range(preset)), _box_of(covered))
+                sheet.PageSetup.PrintArea = _range(sheet, box).Address
+            logger.info(f"Added a signature below {cell.Address} on sheet '{sheet.Name}'")
+            added += 1
+            break
+    return added
+
+
 def _fit_one_page(sheet):
     setup = sheet.PageSetup
     setup.Orientation = 1
@@ -404,14 +478,22 @@ def _job_sheets(config, visible, lookup):
     return [lookup[name.casefold()] for name in wanted]
 
 
-def _export(wb, names, output_pdf, measurer, tidied):
-    """tidied: {tên sheet: số ảnh đã bỏ}, dùng chung giữa các cấu hình."""
+def _export(wb, names, output_pdf, measurer, tidied, signs):
+    """tidied: {tên sheet: (số ảnh đã bỏ, có thiếu chữ ký không, số chữ ký đã thêm)}, dùng chung giữa các cấu hình."""
     for name in names:
         sheet = wb.Worksheets(name)
         # Sheet đã dọn ở cấu hình trước (vd In Full) thì khỏi làm lại
         if name not in tidied:
             hide_dimension_column(sheet)
-            tidied[name] = _tidy_sheet(sheet, measurer)
+            removed = _tidy_sheet(sheet, measurer)
+            missing, added = _lacks_picture(sheet), 0
+            if missing and signs:
+                try:
+                    added = _add_signs(sheet, signs)
+                except Exception:
+                    logger.exception(f"Could not add signatures to sheet '{sheet.Name}'")
+                missing = _lacks_picture(sheet)
+            tidied[name] = removed, missing, added
             _fit_one_page(sheet)
 
     # ExportAsFixedFormat xuất theo thứ tự sheet trong workbook chứ không theo
@@ -430,15 +512,16 @@ def _export(wb, names, output_pdf, measurer, tidied):
     )
 
 
-def print_workbook(excel, file, jobs):
+def print_workbook(excel, file, jobs, signs=()):
     """In 1 file Excel ra nhiều PDF.
 
     Workbook chỉ mở đúng 1 lần cho mọi cấu hình — mở lại từng lần vừa chậm vừa
     dễ vướng dialog của Excel.
 
     jobs: [(cấu hình, đường dẫn PDF)].
-    Trả về [(cấu hình, đường dẫn PDF, lỗi hoặc None, {sheet: số ảnh đã bỏ})] — 1 cấu hình hỏng thì các
-    cấu hình còn lại của file đó vẫn in.
+    Trả về [(cấu hình, đường dẫn PDF, lỗi hoặc None, {sheet: số ảnh đã bỏ}, [sheet thiếu chữ ký],
+    {sheet: số chữ ký đã thêm})]
+    — 1 cấu hình hỏng thì các cấu hình còn lại của file đó vẫn in.
     """
     # Work on a local copy. In a OneDrive folder, Excel AutoSave could write the
     # hidden/widened columns and moved sheets back to the source; syncing can
@@ -447,10 +530,10 @@ def print_workbook(excel, file, jobs):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         local = Path(tmp) / file.name
         retry_locked(shutil.copyfile, file, local)
-        return _print_local(excel, local, jobs)
+        return _print_local(excel, local, jobs, signs)
 
 
-def _print_local(excel, file, jobs):
+def _print_local(excel, file, jobs, signs):
     wb = open_workbook(excel, file)
     measurer = _TextMeasurer(excel)
     try:
@@ -465,12 +548,14 @@ def _print_local(excel, file, jobs):
                 if not names:
                     raise MissingSheetError(["(workbook không có sheet nào hiện)"])
                 local_pdf = file.with_name("export.pdf")
-                _export(wb, names, local_pdf, measurer, tidied)
+                _export(wb, names, local_pdf, measurer, tidied, signs)
                 retry_locked(shutil.copyfile, local_pdf, output_pdf)
-                removed = {name: tidied[name] for name in names if tidied[name]}
-                results.append((config, output_pdf, None, removed))
+                removed = {name: tidied[name][0] for name in names if tidied[name][0]}
+                unsigned = [name for name in names if tidied[name][1]]
+                added = {name: tidied[name][2] for name in names if tidied[name][2]}
+                results.append((config, output_pdf, None, removed, unsigned, added))
             except Exception as e:
-                results.append((config, output_pdf, e, {}))
+                results.append((config, output_pdf, e, {}, [], {}))
         return results
     finally:
         measurer.close()
@@ -478,7 +563,8 @@ def _print_local(excel, file, jobs):
 
 
 def run_ctu_batch(root_folders, status_label=None, row_callback=None,
-                  file_key=DEFAULT_FILE_KEY, print_configs=None):
+                  file_key=DEFAULT_FILE_KEY, print_configs=None, signs=None):
+    """signs: [{"text", "image", "width" (cm)}] — ảnh thêm vào sheet không có ảnh nào."""
     file_key = (file_key or "").strip()
     if not file_key:
         raise ValueError("Chưa nhập từ khoá tên file cần in")
@@ -509,6 +595,9 @@ def run_ctu_batch(root_folders, status_label=None, row_callback=None,
     processed = 0
     failed = 0
     files_to_check = set()  # có ảnh bị bỏ, người dùng cần xem lại
+    unsigned_files = set()
+    signed_files = set()  # chữ ký do app tự thêm
+    signs = usable_signs(signs)
 
     with office_app("Excel.Application") as excel:
         for idx, file in enumerate(files, 1):
@@ -518,13 +607,13 @@ def run_ctu_batch(root_folders, status_label=None, row_callback=None,
 
             jobs = [(config, outputs[(file, config)]) for config in configs]
             try:
-                results = print_workbook(excel, file, jobs)
+                results = print_workbook(excel, file, jobs, signs)
             except Exception as e:
                 # Không mở nổi workbook — mọi cấu hình của file này cùng hỏng
                 logger.exception(f"Failed to open CTU file: {file}")
-                results = [(config, target, e, {}) for config, target in jobs]
+                results = [(config, target, e, {}, [], {}) for config, target in jobs]
 
-            for config, target, error, removed in results:
+            for config, target, error, removed, unsigned, added in results:
                 if error is None:
                     try:
                         page_count = len(PdfReader(target).pages)
@@ -536,6 +625,13 @@ def run_ctu_batch(root_folders, status_label=None, row_callback=None,
                         files_to_check.add(file)
                         status += (f"\n⚠️ Đã bỏ {sum(removed.values())} ảnh "
                                    f"({', '.join(removed)}) — kiểm tra lại")
+                    if added:
+                        signed_files.add(file)
+                        status += f"\n⚠️ {SIGN_ADDED}: " + ", ".join(
+                            f"{name} ({n}/{len(signs)})" for name, n in added.items()) + " — kiểm tra lại"
+                    if unsigned:
+                        unsigned_files.add(file)
+                        status += f"\n⚠️ {NO_PICTURE}: {', '.join(unsigned)}"
                     output_pdf = str(target)
                     logger.info(f"Printed '{file}' [{config}] -> '{target}' "
                                 f"({page_count} pages)")
@@ -552,6 +648,10 @@ def run_ctu_batch(root_folders, status_label=None, row_callback=None,
 
     total = len(files) * len(configs)
     check = f" ⚠️ {len(files_to_check)} file có ảnh bị bỏ, hãy kiểm tra lại." if files_to_check else ""
+    if signed_files:
+        check += f" ⚠️ {len(signed_files)} file {SIGN_ADDED.lower()}, hãy kiểm tra lại."
+    if unsigned_files:
+        check += f" ⚠️ {len(unsigned_files)} file có sheet {NO_PICTURE.lower()}."
     if failed:
         summary = (f"⚠️ Done. Xuất {processed}/{total} PDF từ {len(files)} file, "
                    f"{failed} lỗi — xem cột Status.{check}")
@@ -560,6 +660,6 @@ def run_ctu_batch(root_folders, status_label=None, row_callback=None,
     else:
         summary = f"✅ Done. Xuất {processed} PDF từ {len(files)} file.{check}"
         if status_label:
-            status_label.config(text=summary)
+            status_label.config(text=summary, fg="red" if unsigned_files or signed_files else "blue")
     logger.info(summary)
     return summary

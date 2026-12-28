@@ -23,7 +23,7 @@ Windows-only automation tools for customs/logistics paperwork, mostly Tkinter GU
 cd exportR
 pip install -r requirements.txt
 python main.py
-python test_updater.py     # plain asserts, prints PASS; also test_settings.py, test_so_dinh_danh.py
+python test_updater.py     # plain asserts, prints PASS; also test_settings.py, test_so_dinh_danh.py, test_ctu.py, test_ctu_signs.py
 python build.py            # writes dist/Poppico.exe and dist/latest.json
 
 # Other projects, from the repo root
@@ -59,7 +59,7 @@ Raise `VERSION` in `exportR/version.py`, commit and push `main`, then push a mat
 - **HS Check** — `hs_code_check.py` highlights matching codes in column E of `CARGOES_LIST*` files, in place. Codes come from the Google Sheet cache in `%LOCALAPPDATA%\exportR`, else `resources/hs_code.json`.
 - **CTU** — `modules/ctu.py` prints workbooks matching a filename keyword. Each print config yields one PDF: `In Full` gives `CIPL.pdf`, others are comma-separated sheet names. Existing PDFs are never overwritten, but numbered `(1)`, `(2)`. `modules/attach.py` appends PDF/Word/Excel files, always rebuilding from the first `base_pages` pages so re-attaching replaces earlier attachments.
 
-Before a sheet is exported, `ctu.py` hides the `Dimension` column, removes pasted screenshots (wider than both 40% of the table and 9 cm, so stamps and signatures survive), widens clipped columns and shrinks the print area to the content. Removed pictures must stay visible to the user as a warning in the results table.
+Before a sheet is exported, `ctu.py` hides the `Dimension` column, removes pasted screenshots (wider than both 40% of the table and 9 cm, so stamps and signatures survive), widens clipped columns and shrinks the print area to the content. Removed pictures must stay visible to the user as a warning in the results table. So must sheets that print without any picture (`NO_PICTURE`: the digital signature is missing); `python test_ctu.py` covers this with real Excel. If the user chose signature images in the CTU form (`modules/signs.py`), they are added to such sheets below the configured text, at its lowest occurrence with empty cells underneath, and the row still warns (`SIGN_ADDED`); `python test_ctu_signs.py`. Images live only in `%LOCALAPPDATA%\exportR\signs`: never commit or bundle a real stamp, this repo and the exe are public.
 
 - **Số định danh** — `modules/so_dinh_danh.py` issues customs numbers on `pus.customs.gov.vn` by sending its ADF POSTs. The user can type the account in the app, which only fills the login form (never log the password; it is saved only if the user ticks "Nhớ mật khẩu", encrypted by `settings.py:set_secret`), and does the captcha in a private Chrome window, or Edge when Chrome is missing or cannot be controlled, driven over a pipe (`modules/browser.py`). Each number is posted to the user's Google Sheet Apps Script (webR's payload); only one that could not be sent stays as an Excel file in `%LOCALAPPDATA%\exportR\so_dinh_danh`. Tests must never use the default script URL, it is the live sheet. Each `pt1:cb3` request creates a real number: never retry it, and never send it from the page, because the browser silently re-sends a POST when the connection drops. `python test_so_dinh_danh.py` covers this against a fake site (add `Chrome` or `Edge` to pick the browser).
 
