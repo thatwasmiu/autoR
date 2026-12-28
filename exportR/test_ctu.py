@@ -20,12 +20,13 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     wb = Workbook()
     wb.remove(wb.active)
 
-    def add_sheet(name, *pictures, text="", print_area=None):
-        """pictures: (cell, width in pixels)"""
+    def add_sheet(name, *pictures, text="", header="", print_area=None):
+        """pictures: (cell, width in pixels). text is where people sign: nothing below it"""
         sheet = wb.create_sheet(name)
-        sheet.append([text])
+        sheet.append([header])
         for row in range(1, 11):
             sheet.append([f"Item {row}", row, row * 2, row * 3])
+        sheet.append([text])
         for cell, width in pictures:
             image = Image(tmp / "sign.png")
             image.width = width
@@ -41,8 +42,10 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     add_sheet("Both1", ("B8", 100), text=f"Between {HQ} and {RQ}")
     add_sheet("Both2", ("B8", 100), ("D8", 100), text=f"Between {HQ} and {RQ}")
     add_sheet("Screenshot", ("A12", 900), text=HQ)              # removed before printing, so not a signature
-    add_sheet("Outside", ("H20", 100), text=HQ, print_area="A1:D11")  # would not be on the PDF
+    add_sheet("Outside", ("H20", 100), text=HQ, print_area="A1:D12")  # would not be on the PDF
     add_sheet("Grouped", ("B2", 60), ("B8", 60), text=f"{HQ} / {RQ}")
+    add_sheet("Header1", ("B8", 100), text=HQ, header=f"Buyer: {RQ}")  # the buyer does not sign an invoice
+    add_sheet("Header0", text=HQ, header=f"Buyer: {RQ}")
     wb.create_sheet("Empty")
     file = folder / f"{ctu.DEFAULT_FILE_KEY} 1.xlsx"
     wb.save(file)
@@ -59,7 +62,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         row_callback=lambda excel_path, pdf, status, pages, config: rows.update({config: status}))
 
 warning = lambda config: [line for line in rows[config].split("\n") if ctu.NO_PICTURE in line]
-short = {"NoName": "0/1", "Seller0": "0/1", "Buyer0": "0/1", "Both0": "0/2", "Both1": "1/2", "Screenshot": "0/1", "Outside": "0/1"}
+short = {"NoName": "0/1", "Seller0": "0/1", "Buyer0": "0/1", "Both0": "0/2", "Both1": "1/2", "Screenshot": "0/1", "Outside": "0/1", "Header0": "0/1"}
 for name in names:
     wanted = [f"⚠️ {ctu.NO_PICTURE}: {name} ({short[name]})"] if name in short else []
     assert warning(name) == wanted, (name, rows[name])

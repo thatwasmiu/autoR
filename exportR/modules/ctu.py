@@ -399,13 +399,26 @@ def _printed_pictures(sheet):
 
 
 def _count_signatures(sheet, signs):
-    """(số ảnh đang có, số ảnh cần có): mỗi tên công ty có trong sheet cần 1 ảnh, và
-    sheet có nội dung thì luôn cần ít nhất 1 ảnh."""
+    """(số ảnh đang có, số ảnh cần có): mỗi công ty có tên ở chỗ ký cần 1 ảnh, và sheet
+    có nội dung thì luôn cần ít nhất 1 ảnh.
+
+    Chỗ ký là tên có ô ngay dưới còn trống. Tên ở phần Seller/Buyer đầu trang thì ngay
+    dưới là địa chỉ: người mua có tên trên invoice nhưng không ký.
+    """
     try:
-        texts = [_plain(value) for _, _, value in _filled_cells(sheet.UsedRange)]
-        if not texts:
+        cells = {(r, c): _plain(value) for r, c, value in _filled_cells(sheet.UsedRange)}
+        if not cells:
             return 0, 0
-        needed = sum(any(_plain(sign["text"]) in text for text in texts) for sign in signs)
+
+        def must_sign(company):
+            for (r, c), text in cells.items():
+                if company in text:
+                    _, left, bottom, right = _box_of(sheet.Cells(r, c).MergeArea)
+                    if not any((bottom + 1, col) in cells for col in range(left, right + 1)):
+                        return True
+            return False
+
+        needed = sum(must_sign(_plain(sign["text"])) for sign in signs)
         return sum(count for _, count in _printed_pictures(sheet)), max(1, needed)
     except Exception:
         logger.exception(f"Could not look for signatures on sheet '{sheet.Name}'")
@@ -455,7 +468,11 @@ def _add_signs(sheet, signs, limit):
             if any(_overlaps(spot, picture) for picture in signed):
                 shape.Delete()
                 break
-            covered = sheet.Range(shape.TopLeftCell, shape.BottomRightCell)
+            # Không dùng TopLeftCell: khi sheet có zoom, Excel làm tròn và báo cả dòng
+            # tên công ty lẫn cột bên trái, tưởng như ảnh đè lên chữ
+            first = c if shape.Left >= name.Left else shape.TopLeftCell.Column
+            corner = shape.BottomRightCell
+            covered = _range(sheet, (r + name.Rows.Count, first, corner.Row, corner.Column))
             if count_filled(covered):
                 shape.Delete()
                 continue
@@ -588,7 +605,7 @@ def _print_local(excel, file, jobs, signs):
 
 def run_ctu_batch(root_folders, status_label=None, row_callback=None,
                   file_key=DEFAULT_FILE_KEY, print_configs=None, signs=None):
-    """signs: [{"text", "image", "width" (cm)}] — mỗi chữ có trong sheet cần 1 ảnh;
+    """signs: [{"text", "image", "width" (cm)}] — mỗi chữ có ở chỗ ký cần 1 ảnh;
     thiếu thì thêm ảnh của nó (nếu đã chọn) và cảnh báo."""
     file_key = (file_key or "").strip()
     if not file_key:

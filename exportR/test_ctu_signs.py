@@ -66,6 +66,15 @@ def add_sheet(name, hq_foot=None, rq_foot=None, signed=None, print_area=None):
 add_sheet("Contract", HQ, "RQ Technology Electronics VIETNAM\nCompany Limited")  # other spacing and case
 add_sheet("Invoice", HQ, print_area="A1:F18")
 add_sheet("HeaderOnly")
+add_sheet("Zoomed", None, RQ)
+# Zoomed and behind the workbook that measures the clipped text in C8, Excel says a
+# picture just below row 18 starts in row 18
+wb["Zoomed"]["B18"], wb["Zoomed"]["C8"] = HQ, "A long text that the next cell cuts off"
+wb["Zoomed"].sheet_view.zoomScale = 85
+for row in range(1, 19):
+    wb["Zoomed"].row_dimensions[row].height = 13.8
+add_sheet("Pasted", HQ, signed="A19")  # a screenshot where the signature should be: removed, then signed
+wb["Pasted"]._images[0].width = 700
 add_sheet("SellerSigned", HQ, RQ, signed="A19")  # only the other one is missing
 add_sheet("BuyerSigned", HQ, RQ, signed="E19")
 file = folder / f"{ctu.DEFAULT_FILE_KEY}.xlsx"
@@ -89,7 +98,7 @@ ctu._add_signs = spy
 def run(chosen):
     rows = {}
     summary = ctu.run_ctu_batch(
-        [folder], print_configs=["Contract", "Invoice", "HeaderOnly", "SellerSigned", "BuyerSigned"], signs=chosen,
+        [folder], print_configs=["Contract", "Invoice", "HeaderOnly", "Zoomed", "Pasted", "SellerSigned", "BuyerSigned"], signs=chosen,
         row_callback=lambda excel_path, pdf, status, pages, config: rows.update({config: (status, pdf)}))
     return rows, summary
 
@@ -97,8 +106,12 @@ def run(chosen):
 both = [{"text": HQ, "image": stored, "width": 7}, {"text": RQ, "image": stored, "width": 5}]
 rows, summary = run(both)
 assert rows["Contract"][0] == f"OK Page: 1\n⚠️ {ctu.SIGN_ADDED}: Contract (+2) — kiểm tra lại", rows
-assert rows["Invoice"][0] == f"OK Page: 1\n⚠️ {ctu.SIGN_ADDED}: Invoice (+1) — kiểm tra lại\n⚠️ {ctu.NO_PICTURE}: Invoice (1/2)", rows
-assert rows["HeaderOnly"][0] == f"OK Page: 1\n⚠️ {ctu.NO_PICTURE}: HeaderOnly (0/2)", rows
+assert rows["Invoice"][0] == f"OK Page: 1\n⚠️ {ctu.SIGN_ADDED}: Invoice (+1) — kiểm tra lại", rows
+assert rows["HeaderOnly"][0] == f"OK Page: 1\n⚠️ {ctu.NO_PICTURE}: HeaderOnly (0/1)", rows
+assert rows["Zoomed"][0] == f"OK Page: 1\n⚠️ {ctu.SIGN_ADDED}: Zoomed (+2) — kiểm tra lại", rows
+assert rows["Pasted"][0] == (f"OK Page: 1\n⚠️ Đã bỏ 1 ảnh (Pasted) — kiểm tra lại\n"
+                             f"⚠️ {ctu.SIGN_ADDED}: Pasted (+1) — kiểm tra lại"), rows
+assert [p[:3] for p in placed["Pasted"]] == [(19, 1, 198)], placed
 for name, column in (("SellerSigned", 4), ("BuyerSigned", 1)):
     assert rows[name][0] == f"OK Page: 1\n⚠️ {ctu.SIGN_ADDED}: {name} (+1) — kiểm tra lại", rows
     assert len(placed[name]) == 2 and placed[name][1][:2] == (19, column), (name, placed[name])
