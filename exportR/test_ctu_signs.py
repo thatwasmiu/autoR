@@ -41,7 +41,7 @@ wb = Workbook()
 wb.remove(wb.active)
 
 
-def add_sheet(name, hq_foot=None, rq_foot=None, signed=False, print_area=None):
+def add_sheet(name, hq_foot=None, rq_foot=None, signed=None, print_area=None):
     """Both names are always in the header with an address below, like on an invoice."""
     sheet = wb.create_sheet(name)
     for column in "ABCDEF":
@@ -58,7 +58,7 @@ def add_sheet(name, hq_foot=None, rq_foot=None, signed=False, print_area=None):
         sheet["D18"] = rq_foot
         sheet["D18"].alignment = Alignment(horizontal="center")
     if signed:
-        sheet.add_image(Image(source), "A19")
+        sheet.add_image(Image(source), signed)
         sheet._images[0].width, sheet._images[0].height = 100, 70
     sheet.print_area = print_area
 
@@ -66,7 +66,8 @@ def add_sheet(name, hq_foot=None, rq_foot=None, signed=False, print_area=None):
 add_sheet("Contract", HQ, "RQ Technology Electronics VIETNAM\nCompany Limited")  # other spacing and case
 add_sheet("Invoice", HQ, print_area="A1:F18")
 add_sheet("HeaderOnly")
-add_sheet("Signed", HQ, RQ, signed=True)
+add_sheet("SellerSigned", HQ, RQ, signed="A19")  # only the other one is missing
+add_sheet("BuyerSigned", HQ, RQ, signed="E19")
 file = folder / f"{ctu.DEFAULT_FILE_KEY}.xlsx"
 wb.save(file)
 original = file.read_bytes()
@@ -75,8 +76,8 @@ placed = {}
 add_signs = ctu._add_signs
 
 
-def spy(sheet, chosen):
-    result = add_signs(sheet, chosen)
+def spy(sheet, *args):
+    result = add_signs(sheet, *args)
     placed[sheet.Name] = [(s.TopLeftCell.Row, s.TopLeftCell.Column, round(s.Width), s.Left, s.Top) for s in sheet.Shapes]
     placed[sheet.Name + " area"] = sheet.PageSetup.PrintArea
     return result
@@ -88,17 +89,19 @@ ctu._add_signs = spy
 def run(chosen):
     rows = {}
     summary = ctu.run_ctu_batch(
-        [folder], print_configs=["Contract", "Invoice", "HeaderOnly", "Signed"], signs=chosen,
+        [folder], print_configs=["Contract", "Invoice", "HeaderOnly", "SellerSigned", "BuyerSigned"], signs=chosen,
         row_callback=lambda excel_path, pdf, status, pages, config: rows.update({config: (status, pdf)}))
     return rows, summary
 
 
 both = [{"text": HQ, "image": stored, "width": 7}, {"text": RQ, "image": stored, "width": 5}]
 rows, summary = run(both)
-assert rows["Contract"][0] == f"OK Page: 1\n⚠️ {ctu.SIGN_ADDED}: Contract (2/2) — kiểm tra lại", rows
-assert rows["Invoice"][0] == f"OK Page: 1\n⚠️ {ctu.SIGN_ADDED}: Invoice (1/2) — kiểm tra lại", rows
-assert rows["HeaderOnly"][0] == f"OK Page: 1\n⚠️ {ctu.NO_PICTURE}: HeaderOnly", rows
-assert rows["Signed"][0] == "OK Page: 1" and "Signed" not in placed, rows
+assert rows["Contract"][0] == f"OK Page: 1\n⚠️ {ctu.SIGN_ADDED}: Contract (+2) — kiểm tra lại", rows
+assert rows["Invoice"][0] == f"OK Page: 1\n⚠️ {ctu.SIGN_ADDED}: Invoice (+1) — kiểm tra lại\n⚠️ {ctu.NO_PICTURE}: Invoice (1/2)", rows
+assert rows["HeaderOnly"][0] == f"OK Page: 1\n⚠️ {ctu.NO_PICTURE}: HeaderOnly (0/2)", rows
+for name, column in (("SellerSigned", 4), ("BuyerSigned", 1)):
+    assert rows[name][0] == f"OK Page: 1\n⚠️ {ctu.SIGN_ADDED}: {name} (+1) — kiểm tra lại", rows
+    assert len(placed[name]) == 2 and placed[name][1][:2] == (19, column), (name, placed[name])
 (row1, col1, width1, *_), (row2, col2, width2, left2, _) = placed["Contract"]
 assert (row1, col1, width1) == (19, 1, 198) and row2 == 19 and col2 >= 4 and width2 == 142, placed
 assert len(placed["Invoice"]) == 1 and placed["Invoice"][0][0] == 19 and not placed["HeaderOnly"], placed
@@ -106,8 +109,8 @@ assert int(placed["Invoice area"].rsplit("$", 1)[1]) > 20, placed  # the page gr
 assert ctu.SIGN_ADDED.lower() in summary.lower() and ctu.NO_PICTURE.lower() in summary.lower(), summary
 assert file.read_bytes() == original, "the user's Excel file must not change"
 
-# Nothing chosen, picture gone or text empty: only warn, as before
-for chosen in ([], [{"text": HQ, "image": "", "width": 7}], [{"text": HQ, "image": tmp.name + "/gone.png", "width": 7}],
-               [{"text": " . ", "image": stored, "width": 7}]):
-    assert run(chosen)[0]["Contract"][0] == f"OK Page: 1\n⚠️ {ctu.NO_PICTURE}: Contract", chosen
+# Picture not chosen or gone: only warn. Without any text one picture is still needed
+for need, chosen in ((1, [{"text": HQ, "image": "", "width": 7}]), (1, [{"text": HQ, "image": tmp.name + "/gone.png", "width": 7}])):
+    assert run(chosen)[0]["Contract"][0] == f"OK Page: 1\n⚠️ {ctu.NO_PICTURE}: Contract (0/{need})", chosen
+assert run([{"text": " . ", "image": stored, "width": 7}])[0]["Contract"][0] == f"OK Page: 1\n⚠️ {ctu.NO_PICTURE}: Contract (0/1)"
 print("PASS")

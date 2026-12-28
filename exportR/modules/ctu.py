@@ -9,6 +9,7 @@ from PyPDF2 import PdfReader
 from .errors import describe_error
 from .files import retry_locked
 from .office import office_app
+from .signs import DEFAULT_SIGNS
 
 logger = logging.getLogger("exportR." + __name__)
 
@@ -284,7 +285,7 @@ PASTED_IMAGE_RATIO = 0.4
 PASTED_IMAGE_MIN_WIDTH = 255  # point
 MSO_COMMENT, MSO_GROUP, MSO_LINKED_PICTURE, MSO_PICTURE, MSO_GRAPHIC = 4, 6, 11, 13, 28
 
-# Cảnh báo sheet không có ảnh nào được in ra. main.py tô nền dòng có chữ này.
+# Cảnh báo sheet in ra ít ảnh hơn số công ty phải ký. main.py tô nền dòng có chữ này.
 NO_PICTURE = "Thiếu chữ ký số"
 SIGN_ADDED = "Đã tự thêm chữ ký"  # cũng được tô nền: người dùng phải xem lại
 POINTS_PER_CM = 72 / 2.54
@@ -378,26 +379,37 @@ def _tidy_sheet(sheet, measurer):
     return removed
 
 
-def _is_picture(shape):
+def _count_pictures(shape):
     if shape.Type == MSO_GROUP:
-        return any(_is_picture(item) for item in shape.GroupItems)
-    return shape.Type in (MSO_PICTURE, MSO_LINKED_PICTURE, MSO_GRAPHIC)
+        return sum(_count_pictures(item) for item in shape.GroupItems)
+    return int(shape.Type in (MSO_PICTURE, MSO_LINKED_PICTURE, MSO_GRAPHIC))
 
 
-def _lacks_picture(sheet):
-    """Sheet có nội dung nhưng không có ảnh (chữ ký số, con dấu) nào nằm trong
-    vùng in. Gọi sau _tidy_sheet: ảnh chụp màn hình đã bỏ không tính là chữ ký."""
+def _printed_pictures(sheet):
+    """[(ảnh, số ảnh trong đó)] nằm trong vùng in. Gọi sau _tidy_sheet: ảnh chụp màn
+    hình đã bỏ không tính là chữ ký."""
+    area = sheet.PageSetup.PrintArea
+    found = []
+    for shape in sheet.Shapes:
+        count = _count_pictures(shape) if shape.Visible else 0
+        if count and (not area or sheet.Application.Intersect(
+                sheet.Range(shape.TopLeftCell, shape.BottomRightCell), sheet.Range(area)) is not None):
+            found.append((shape, count))
+    return found
+
+
+def _count_signatures(sheet, signs):
+    """(số ảnh đang có, số ảnh cần có): mỗi tên công ty có trong sheet cần 1 ảnh, và
+    sheet có nội dung thì luôn cần ít nhất 1 ảnh."""
     try:
-        excel = sheet.Application
-        area = sheet.PageSetup.PrintArea
-        for shape in sheet.Shapes:
-            if shape.Visible and _is_picture(shape) and (not area or excel.Intersect(
-                    sheet.Range(shape.TopLeftCell, shape.BottomRightCell), sheet.Range(area)) is not None):
-                return False
-        return excel.WorksheetFunction.CountA(sheet.Cells) > 0
+        texts = [_plain(value) for _, _, value in _filled_cells(sheet.UsedRange)]
+        if not texts:
+            return 0, 0
+        needed = sum(any(_plain(sign["text"]) in text for text in texts) for sign in signs)
+        return sum(count for _, count in _printed_pictures(sheet)), max(1, needed)
     except Exception:
-        logger.exception(f"Could not look for a signature on sheet '{sheet.Name}'")
-        return True  # không kiểm tra được thì để người dùng tự xem lại
+        logger.exception(f"Could not look for signatures on sheet '{sheet.Name}'")
+        return 0, 1  # không kiểm tra được thì để người dùng tự xem lại
 
 
 def _plain(text):
@@ -405,20 +417,27 @@ def _plain(text):
     return "".join(ch for ch in str(text).casefold() if ch.isalnum())
 
 
-def usable_signs(signs):
-    return [s for s in signs or [] if _plain(s["text"]) and s["image"] and os.path.isfile(s["image"])]
+def _overlaps(a, b):
+    """a, b: (trái, trên, phải, dưới)"""
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 
 
-def _add_signs(sheet, signs):
-    """Đặt từng ảnh ngay dưới dòng chữ của nó. Trả về số ảnh đã thêm.
+def _add_signs(sheet, signs, limit):
+    """Đặt từng ảnh ngay dưới dòng chữ của nó, tối đa limit ảnh. Trả về số ảnh đã thêm.
 
     Tên công ty thường có ở cả đầu trang lẫn chỗ ký, nên lấy chỗ thấp nhất mà bên
-    dưới còn trống: ở đầu trang thì ngay dưới tên là địa chỉ.
+    dưới còn trống: ở đầu trang thì ngay dưới tên là địa chỉ. Chỗ đó đã có ảnh sẵn
+    trong file nghĩa là công ty này đã ký.
     """
     cells = sorted(_filled_cells(sheet.UsedRange), reverse=True, key=lambda cell: cell[0])
     count_filled = sheet.Application.WorksheetFunction.CountA
+    signed = [(s.Left, s.Top, s.Left + s.Width, s.Top + s.Height) for s, _ in _printed_pictures(sheet)]
     added = 0
     for sign in signs:
+        if added == limit:
+            break
+        if not (sign["image"] and os.path.isfile(sign["image"])):
+            continue
         wanted = _plain(sign["text"])
         for r, c, value in cells:
             if wanted not in _plain(value):
@@ -432,6 +451,10 @@ def _add_signs(sheet, signs):
             if cell.HorizontalAlignment == XL_CENTER:
                 left += (name.Width - shape.Width) / 2
             shape.Left, shape.Top = max(0, left), name.Top + name.Height + 1
+            spot = shape.Left, name.Top, shape.Left + shape.Width, shape.Top + shape.Height
+            if any(_overlaps(spot, picture) for picture in signed):
+                shape.Delete()
+                break
             covered = sheet.Range(shape.TopLeftCell, shape.BottomRightCell)
             if count_filled(covered):
                 shape.Delete()
@@ -479,21 +502,21 @@ def _job_sheets(config, visible, lookup):
 
 
 def _export(wb, names, output_pdf, measurer, tidied, signs):
-    """tidied: {tên sheet: (số ảnh đã bỏ, có thiếu chữ ký không, số chữ ký đã thêm)}, dùng chung giữa các cấu hình."""
+    """tidied: {tên sheet: (số ảnh đã bỏ, (số ảnh có, số ảnh cần), số chữ ký đã thêm)}, dùng chung giữa các cấu hình."""
     for name in names:
         sheet = wb.Worksheets(name)
         # Sheet đã dọn ở cấu hình trước (vd In Full) thì khỏi làm lại
         if name not in tidied:
             hide_dimension_column(sheet)
             removed = _tidy_sheet(sheet, measurer)
-            missing, added = _lacks_picture(sheet), 0
-            if missing and signs:
+            (have, need), added = _count_signatures(sheet, signs), 0
+            if have < need:
                 try:
-                    added = _add_signs(sheet, signs)
+                    added = _add_signs(sheet, signs, need - have)
                 except Exception:
                     logger.exception(f"Could not add signatures to sheet '{sheet.Name}'")
-                missing = _lacks_picture(sheet)
-            tidied[name] = removed, missing, added
+                have, need = _count_signatures(sheet, signs)
+            tidied[name] = removed, (have, need), added
             _fit_one_page(sheet)
 
     # ExportAsFixedFormat xuất theo thứ tự sheet trong workbook chứ không theo
@@ -519,7 +542,7 @@ def print_workbook(excel, file, jobs, signs=()):
     dễ vướng dialog của Excel.
 
     jobs: [(cấu hình, đường dẫn PDF)].
-    Trả về [(cấu hình, đường dẫn PDF, lỗi hoặc None, {sheet: số ảnh đã bỏ}, [sheet thiếu chữ ký],
+    Trả về [(cấu hình, đường dẫn PDF, lỗi hoặc None, {sheet: số ảnh đã bỏ}, ["sheet thiếu chữ ký (có/cần)"],
     {sheet: số chữ ký đã thêm})]
     — 1 cấu hình hỏng thì các cấu hình còn lại của file đó vẫn in.
     """
@@ -551,7 +574,8 @@ def _print_local(excel, file, jobs, signs):
                 _export(wb, names, local_pdf, measurer, tidied, signs)
                 retry_locked(shutil.copyfile, local_pdf, output_pdf)
                 removed = {name: tidied[name][0] for name in names if tidied[name][0]}
-                unsigned = [name for name in names if tidied[name][1]]
+                unsigned = [f"{name} ({have}/{need})" for name in names
+                            for have, need in [tidied[name][1]] if have < need]
                 added = {name: tidied[name][2] for name in names if tidied[name][2]}
                 results.append((config, output_pdf, None, removed, unsigned, added))
             except Exception as e:
@@ -564,7 +588,8 @@ def _print_local(excel, file, jobs, signs):
 
 def run_ctu_batch(root_folders, status_label=None, row_callback=None,
                   file_key=DEFAULT_FILE_KEY, print_configs=None, signs=None):
-    """signs: [{"text", "image", "width" (cm)}] — ảnh thêm vào sheet không có ảnh nào."""
+    """signs: [{"text", "image", "width" (cm)}] — mỗi chữ có trong sheet cần 1 ảnh;
+    thiếu thì thêm ảnh của nó (nếu đã chọn) và cảnh báo."""
     file_key = (file_key or "").strip()
     if not file_key:
         raise ValueError("Chưa nhập từ khoá tên file cần in")
@@ -597,7 +622,7 @@ def run_ctu_batch(root_folders, status_label=None, row_callback=None,
     files_to_check = set()  # có ảnh bị bỏ, người dùng cần xem lại
     unsigned_files = set()
     signed_files = set()  # chữ ký do app tự thêm
-    signs = usable_signs(signs)
+    signs = [s for s in (DEFAULT_SIGNS if signs is None else signs) if _plain(s["text"])]
 
     with office_app("Excel.Application") as excel:
         for idx, file in enumerate(files, 1):
@@ -628,7 +653,7 @@ def run_ctu_batch(root_folders, status_label=None, row_callback=None,
                     if added:
                         signed_files.add(file)
                         status += f"\n⚠️ {SIGN_ADDED}: " + ", ".join(
-                            f"{name} ({n}/{len(signs)})" for name, n in added.items()) + " — kiểm tra lại"
+                            f"{name} (+{n})" for name, n in added.items()) + " — kiểm tra lại"
                     if unsigned:
                         unsigned_files.add(file)
                         status += f"\n⚠️ {NO_PICTURE}: {', '.join(unsigned)}"

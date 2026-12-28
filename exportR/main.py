@@ -409,11 +409,12 @@ def run_app():
         next((on for name, on in saved_configs if is_full(name)), True))
     set_config_rows([(name, on) for name, on in saved_configs if not is_full(name)])
 
-    # Chữ ký tự thêm vào sheet không có ảnh nào: mỗi dòng là 1 ảnh và chữ mà ảnh nằm
-    # dưới. Chưa chọn ảnh thì dòng đó không làm gì, sheet thiếu vẫn bị cảnh báo.
+    # Mỗi dòng là 1 công ty phải ký: sheet có chữ đó thì cần 1 ảnh (sheet nào cũng cần ít
+    # nhất 1), thiếu thì cảnh báo,
+    # và nếu đã chọn ảnh thì tự thêm ngay dưới chữ đó.
     ctu_sign_on = tk.BooleanVar(value=get_setting("ctu_signs_on", True))
     ctu_sign_frame = tk.LabelFrame(ctu_config_frame, labelwidget=tk.Checkbutton(
-        ctu_config_frame, text="Tự thêm chữ ký vào sheet bị thiếu", variable=ctu_sign_on))
+        ctu_config_frame, text="Tự thêm chữ ký vào sheet bị thiếu (mỗi tên có trong sheet cần 1 ảnh)", variable=ctu_sign_on))
     ctu_sign_frame.grid(row=0, column=2, rowspan=3, sticky="n", padx=(16, 0))
     ctu_sign_rows = tk.Frame(ctu_sign_frame)
     ctu_sign_rows.pack(padx=6, pady=(2, 0))
@@ -487,7 +488,8 @@ def run_app():
             signs.append({"text": item["text"].get().strip(), "image": item["image"], "width": width})
         set_setting("ctu_signs", signs)
         set_setting("ctu_signs_on", ctu_sign_on.get())
-        return signs if ctu_sign_on.get() else []
+        # Tắt tự thêm thì vẫn cần các dòng chữ để cảnh báo
+        return signs if ctu_sign_on.get() else [{**sign, "image": ""} for sign in signs]
 
     for sign in get_setting("ctu_signs", sign_images.DEFAULT_SIGNS):
         add_sign_row(sign)

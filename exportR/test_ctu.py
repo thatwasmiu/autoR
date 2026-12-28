@@ -6,8 +6,10 @@ from openpyxl import Workbook
 from openpyxl.drawing.image import Image
 from PIL import Image as Picture
 
-from modules import ctu
+from modules import ctu, signs
 from modules.office import office_app
+
+HQ, RQ = (sign["text"] for sign in signs.DEFAULT_SIGNS)
 
 with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     tmp = Path(tmp)
@@ -18,9 +20,10 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     wb = Workbook()
     wb.remove(wb.active)
 
-    def add_sheet(name, *pictures, print_area=None):
+    def add_sheet(name, *pictures, text="", print_area=None):
         """pictures: (cell, width in pixels)"""
         sheet = wb.create_sheet(name)
+        sheet.append([text])
         for row in range(1, 11):
             sheet.append([f"Item {row}", row, row * 2, row * 3])
         for cell, width in pictures:
@@ -29,13 +32,18 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             sheet.add_image(image, cell)
         sheet.print_area = print_area
 
-    add_sheet("Signed", ("B8", 100))
-    add_sheet("Unsigned")
-    add_sheet("Screenshot", ("A12", 900))                       # removed before printing, so not a signature
-    add_sheet("Both", ("A12", 900), ("B8", 100))
-    add_sheet("Outside", ("H20", 100), print_area="A1:D10")     # would not be on the PDF
-    add_sheet("Grouped", ("B2", 60), ("B8", 60))
-    wb.create_sheet("Empty")                                    # nothing to sign
+    add_sheet("NoName")                                         # still needs one picture
+    add_sheet("NoName1", ("B8", 100))
+    add_sheet("Seller0", text=HQ)
+    add_sheet("Seller1", ("B8", 100), text=HQ)
+    add_sheet("Buyer0", text=RQ)
+    add_sheet("Both0", text=f"Between {HQ} and {RQ}")
+    add_sheet("Both1", ("B8", 100), text=f"Between {HQ} and {RQ}")
+    add_sheet("Both2", ("B8", 100), ("D8", 100), text=f"Between {HQ} and {RQ}")
+    add_sheet("Screenshot", ("A12", 900), text=HQ)              # removed before printing, so not a signature
+    add_sheet("Outside", ("H20", 100), text=HQ, print_area="A1:D11")  # would not be on the PDF
+    add_sheet("Grouped", ("B2", 60), ("B8", 60), text=f"{HQ} / {RQ}")
+    wb.create_sheet("Empty")
     file = folder / f"{ctu.DEFAULT_FILE_KEY} 1.xlsx"
     wb.save(file)
     with office_app("Excel.Application") as excel:
@@ -45,16 +53,19 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         book.Close(True)
 
     rows = {}
+    names = [name for name in wb.sheetnames if name != "Empty"]
     summary = ctu.run_ctu_batch(
-        [folder], print_configs=[ctu.FULL, "Signed", "Unsigned", "Unsigned, Signed", "Empty, Signed", "Missing"],
+        [folder], print_configs=[ctu.FULL, "Missing", "Seller0, Both1", *names],
         row_callback=lambda excel_path, pdf, status, pages, config: rows.update({config: status}))
 
 warning = lambda config: [line for line in rows[config].split("\n") if ctu.NO_PICTURE in line]
-assert rows["Signed"] == "OK Page: 1", rows
-assert warning("Unsigned") == [f"⚠️ {ctu.NO_PICTURE}: Unsigned"], rows
-assert warning("Unsigned, Signed") == [f"⚠️ {ctu.NO_PICTURE}: Unsigned"], rows
-assert not warning("Empty, Signed") and rows["Missing"].startswith("❌") and not warning("Missing"), rows
-assert warning(ctu.FULL) == [f"⚠️ {ctu.NO_PICTURE}: Unsigned, Screenshot, Outside"], rows
-assert "Đã bỏ 2 ảnh" in rows[ctu.FULL], rows  # the older warning is still there
+short = {"NoName": "0/1", "Seller0": "0/1", "Buyer0": "0/1", "Both0": "0/2", "Both1": "1/2", "Screenshot": "0/1", "Outside": "0/1"}
+for name in names:
+    wanted = [f"⚠️ {ctu.NO_PICTURE}: {name} ({short[name]})"] if name in short else []
+    assert warning(name) == wanted, (name, rows[name])
+assert warning("Seller0, Both1") == [f"⚠️ {ctu.NO_PICTURE}: Seller0 (0/1), Both1 (1/2)"], rows
+assert warning(ctu.FULL) == [f"⚠️ {ctu.NO_PICTURE}: " + ", ".join(f"{n} ({c})" for n, c in short.items())], rows
+assert rows["Missing"].startswith("❌") and not warning("Missing"), rows
+assert "Đã bỏ 1 ảnh" in rows[ctu.FULL], rows  # the older warning is still there
 assert ctu.NO_PICTURE.lower() in summary.lower() and "1 file" in summary, summary
 print("PASS")
